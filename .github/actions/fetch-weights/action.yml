@@ -1,0 +1,47 @@
+name: Fetch model weights
+description: >
+  Downloads the OGSOV/OGSOX weight archive (secret MANGACOLOR_WEIGHTS_URL) into
+  crates/mangacolor so the build embeds the ML colour-detection models. With no
+  secret set (forks, PRs) it only warns and the build goes ahead without the models.
+
+inputs:
+  url:
+    description: Archive URL; pass `secrets.MANGACOLOR_WEIGHTS_URL`.
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        WEIGHTS_URL: ${{ inputs.url }}
+      run: |
+        if [ -z "$WEIGHTS_URL" ]; then
+          echo "::warning::no weights URL is set; building without the embedded ML models"
+          exit 0
+        fi
+        python3 - <<'PY'
+        import os, pathlib, tempfile, urllib.request, zipfile
+
+        # One zip holding `ogsov.npz`, `ogsox_classifier_optimized.onnx` and
+        # `ogsox_lookup_table.npz` (the archive vs-mangacolor's CI publishes). It may
+        # nest them, so match by basename; `ogsov.npz` is stored under the name the
+        # mangacolor build script looks for.
+        wanted = {
+            "ogsov.npz": "ogsov_weights.npz",
+            "ogsox_classifier_optimized.onnx": "ogsox_classifier_optimized.onnx",
+            "ogsox_lookup_table.npz": "ogsox_lookup_table.npz",
+        }
+        archive = pathlib.Path(tempfile.mkdtemp()) / "weights.zip"
+        urllib.request.urlretrieve(os.environ["WEIGHTS_URL"], archive)
+        target = pathlib.Path("crates/mangacolor")
+        target.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(archive) as bundle:
+            entries = {pathlib.Path(n).name: n for n in bundle.namelist()}
+            for source, renamed in wanted.items():
+                if source not in entries:
+                    raise SystemExit(f"{source} is not in the weights archive")
+                (target / renamed).write_bytes(bundle.read(entries[source]))
+                print(f"wrote {target / renamed}")
+        PY

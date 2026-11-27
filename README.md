@@ -6,7 +6,7 @@ worker threads decode pages full-res, downscale (CPU or GPU), upload to GPU text
 ring buffer ahead of the read position, so page changes are just texture swaps.
 
 ## Install (Windows)
-Grab the latest [release](https://github.com/the-database/yosh/releases):
+Grab the latest [release](https://github.com/noaione/yosh/releases):
 - **`yosh-setup-x64.exe`** — installer (per-user, **no admin**). Adds a Start Menu shortcut and lets
   you tick which file types open in yosh — **comic archives** (`.cbz .cbr .cb7`), **images**
   (`.png .jpg .jpeg .webp .gif .bmp .avif`), or both. For a type another app already owns (e.g. `.png`
@@ -20,7 +20,7 @@ Grab the latest [release](https://github.com/the-database/yosh/releases):
 The installer/exe are unsigned, so SmartScreen may warn on first run — choose *More info → Run anyway*.
 
 ## Install (Linux)
-Download **`yosh-linux-x64`** from the latest [release](https://github.com/the-database/yosh/releases),
+Download **`yosh-linux-x64`** from the latest [release](https://github.com/noaione/yosh/releases),
 make it executable and run it:
 
 ```sh
@@ -31,7 +31,7 @@ chmod +x yosh-linux-x64
 It's a single binary. It needs a desktop session (X11 or Wayland) and a GPU driver with Vulkan support.
 
 ## Install (Android)
-Download **`yosh-android.apk`** from the latest [release](https://github.com/the-database/yosh/releases)
+Download **`yosh-android.apk`** from the latest [release](https://github.com/noaione/yosh/releases)
 and install it (allow installs from your browser or file manager when Android asks).
 
 ## Build & run
@@ -43,7 +43,7 @@ cargo run --release -p yosh -- "<path>" [start_page]
 `<path>` is a folder of images, or a `.cbz/.zip`, `.cbr/.rar`, or `.7z/.cb7` archive. With no argument,
 yosh opens the library grid (if a library folder was set) or shows the keys overlay.
 
-Default `cargo build` needs no system libraries (pure-Rust decoders).
+Default `cargo build` needs no system libraries or C toolchain — every decoder is pure Rust.
 
 ## Formats
 - Sources: image folders, CBZ/ZIP, CBR/RAR (UnRAR), 7z/CB7.
@@ -75,6 +75,11 @@ and the models (about 1 GB with an NVIDIA GPU).
   gives its GPU memory back; the next page that needs it loads it again (under a second).
 
 ## Controls (press <kbd>F1</kbd> in-app for the full list)
+The keyboard shortcuts below are the **defaults** — every one of them is
+customizable from the `⌨ Hotkeys` page (top bar, or `⚙ Settings → Configure
+hotkeys…`). Bindings are physical keys, so they work across keyboard layouts;
+`Ctrl`/`Alt`/`Super` combinations can't be bound (they'd steal OS/tool commands).
+
 | | |
 |---|---|
 | Flip | ← → (reading-direction aware), ↑ ↓ / Space / PgUp · PgDn; click a left/right **edge**; wheel |
@@ -121,6 +126,18 @@ the standard build stays toolchain-free:
 ```sh
 cargo build --release -p yosh --features avif   # requires nasm + dav1d (or a vendored build)
 ```
+
+## WebP SIMD (optional)
+WebP decode uses the pure-Rust `wpd` decoder. Its SIMD kernels sit behind an off-by-default feature,
+so the standard build stays toolchain-free:
+
+```sh
+cargo build --release -p yosh --features wpd-simd   # requires nasm on x86-64
+```
+
+On x86-64 the kernels are assembled with `nasm`; on aarch64 they use the C compiler you already have
+(Apple silicon / ARM Linux / Android need nothing extra). Combine features as usual, e.g.
+`--features avif,wpd-simd`.
 
 ## Benchmarks
 - `cargo run --release -p yosh-engine --example seek_bench -- "<book>"` — engine page throughput

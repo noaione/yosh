@@ -3,7 +3,12 @@ name: build-release
 on:
   push:
     tags: ['v*']        # tag a version -> build + publish a Release
+    branches: [naoX]    # every push to the fork's branch -> build artifacts only
   workflow_dispatch: {}  # manual run -> build artifacts only (no release)
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
 
 permissions:
   contents: write
@@ -17,10 +22,19 @@ jobs:
           - os: windows-latest
             bin: target/release/yosh.exe
             asset: yosh-windows-x64.exe
-            rustflags: "-C target-feature=+crt-static"
+            # +avx2 compiles mangacolor's AVX2 kernels (SIMD page detection) and sets
+            # /arch:AVX2 for the rest of the binary, so the Windows build requires a
+            # CPU with AVX2 (2013+). +crt-static keeps the CRT linked in.
+            rustflags: "-C target-feature=+crt-static,+avx2"
           - os: ubuntu-latest
             bin: target/release/yosh
             asset: yosh-linux-x64
+            rustflags: ""
+          # Not a self-update target (update.rs only knows the two above): a plain
+          # artifact / release asset for Apple Silicon.
+          - os: macos-latest
+            bin: target/release/yosh
+            asset: yosh-macos-arm64
             rustflags: ""
     runs-on: ${{ matrix.os }}
     steps:
@@ -81,15 +95,27 @@ jobs:
               "$name=$value" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
             }
           }
+      # nasm assembles wpd's x86-64 SIMD kernels (`wpd-simd`) and dav1d. choco updates
+      # the machine PATH, which this shell hasn't re-read, so find nasm.exe explicitly.
       - name: Install nasm (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           choco install nasm -y --no-progress
-          "C:\Program Files\NASM" | Out-File $env:GITHUB_PATH -Append -Encoding utf8
+          $env:PATH = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+          $nasm = (Get-Command nasm.exe -ErrorAction SilentlyContinue).Source
+          if (-not $nasm) {
+            $found = Get-ChildItem -Path "$env:ProgramFiles\NASM", "${env:ProgramFiles(x86)}\NASM" -Filter nasm.exe -Recurse -ErrorAction SilentlyContinue
+            $nasm = ($found | Select-Object -First 1).FullName
+          }
+          if (-not $nasm) { throw "nasm.exe not found after 'choco install nasm'" }
+          "NASM=$nasm" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          (Split-Path -Parent $nasm) | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          & $nasm -v
       - name: Install nasm (Linux)
         if: runner.os == 'Linux'
         run: sudo apt-get install -y nasm
+
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
@@ -131,8 +157,28 @@ jobs:
           meson setup build --prefix=C:\build -Ddefault_library=static -Denable_tools=false -Denable_examples=false -Db_vscrt=mt --buildtype=release
           ninja -C build install
 
+      - name: Install dav1d (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install dav1d pkg-config
+          echo "PKG_CONFIG_PATH=$(brew --prefix dav1d)/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "SYSTEM_DEPS_DAV1D_LINK=static" >> "$GITHUB_ENV"
+
+      # Embeds the OGSOV/OGSOX models when the MANGACOLOR_WEIGHTS_URL secret exists;
+      # without it the build goes ahead and the ML detection modes are greyed out.
+      - uses: ./.github/actions/fetch-weights
+        with:
+          url: ${{ secrets.MANGACOLOR_WEIGHTS_URL }}
+
+      # wpd-simd: wpd's assembly WebP kernels (nasm on x86-64, the C compiler on arm).
       - name: Build
-        run: cargo build --release -p yosh --features avif
+        run: cargo build --release -p yosh --features avif,wpd-simd
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+
+      - name: Build Windows thumbnail provider
+        if: runner.os == 'Windows'
+        run: cargo build --release -p yosh-thumbnail --features avif,wpd-simd
         env:
           RUSTFLAGS: ${{ matrix.rustflags }}
 
@@ -146,6 +192,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force portable/yosh | Out-Null
           Copy-Item target/release/yosh.exe portable/yosh/yosh.exe
+          Copy-Item target/release/yosh_thumbnail.dll portable/yosh/yosh_thumbnail.dll
           Copy-Item crates/yosh/installer/yosh-portable.txt portable/yosh/yosh-portable.txt
           Compress-Archive -Path portable/yosh -DestinationPath yosh-windows-x64-portable.zip -Force
 
@@ -153,10 +200,14 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $ver = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME -replace '^v','' } else { '0.0.0' }
-          Write-Host "Installer version: $ver"
+          # The Cargo.toml version names the installer (it equals the tag on a release);
+          # Windows version resources want four numbers, so `0.11.3-nao.2` -> 0.11.3.2.
+          $ver = (Select-String -Path crates/yosh/Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if ($ver -notmatch '^(\d+)\.(\d+)\.(\d+)(?:-nao\.(\d+))?$') { throw "Unsupported Cargo version format: $ver" }
+          $num = "$($Matches[1]).$($Matches[2]).$($Matches[3]).$(if ($Matches[4]) { $Matches[4] } else { 0 })"
+          Write-Host "Installer version: $ver ($num)"
           choco install innosetup -y --no-progress
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$ver" crates/yosh/installer/yosh.iss
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$ver" "/DAppNumericVersion=$num" crates/yosh/installer/yosh.iss
           Copy-Item crates/yosh/installer/Output/yosh-setup-x64.exe yosh-setup-x64.exe
 
       - name: Upload build artifact
@@ -240,6 +291,10 @@ jobs:
           echo "VERSION_CODE=$vc"  >> "$GITHUB_ENV"
           echo "APK version $vn (code $vc)"
 
+      - uses: ./.github/actions/fetch-weights
+        with:
+          url: ${{ secrets.MANGACOLOR_WEIGHTS_URL }}
+
       - name: Decode signing keystore
         if: ${{ env.ANDROID_KEYSTORE_BASE64 != '' }}
         run: |
@@ -266,13 +321,3 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           files: yosh-android.apk
-
-  # MangaJaNaiCLI opens a PR that re-pins yosh-image to this release's commit, if crates/yosh-image
-  # changed (its bump-pins.yml). No CLI_VERSION involved: that pin flows the other way.
-  notify-downstream:
-    needs: [build, android]
-    if: startsWith(github.ref, 'refs/tags/v')
-    uses: ./.github/workflows/notify-downstream.yml
-    with:
-      tag: ${{ github.ref_name }}
-    secrets: inherit

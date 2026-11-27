@@ -55,10 +55,16 @@ scripts/flipbench.ps1 -Base <ref> -Book "<book>" [-LibraryRoot "<dir>"]         
   already contain the feature.
 
 - `<path>` = a folder of images, or a `.cbz/.zip`, `.cbr/.rar`, or `.7z/.cb7` archive. No arg → library grid / keys overlay.
-- **The default build needs no C toolchain** — all decoders are pure-Rust (`png`, `jpeg-decoder`,
-  `image`, `qcms`), TLS for self-update is `ureq` over rustls+**ring** (not aws-lc). **Preserve this.**
-  The one exception is AVIF, gated behind an off-by-default feature:
-  `cargo build --release -p yosh --features avif` (needs `nasm` + `dav1d`).
+- **The default build needs no C toolchain** — all decoders are pure-Rust (`png`, `zune-jpeg`,
+  `image`, `qcms`; WebP via `wpd`), TLS for self-update is `ureq` over rustls+**ring** (not aws-lc).
+  **Preserve this.** Two features are *opt-in* and each needs `nasm` **on x86-64 only** (aarch64/ARM
+  assemble with `cc`):
+  - `avif` — AVIF via the `image` crate's dav1d backend (needs `nasm` + `dav1d`):
+    `cargo build --release -p yosh --features avif`.
+  - `wpd-simd` — WebP SIMD (engine-side `wpd-simd = ["wpd/asm"]`). `wpd` is pulled with
+    `default-features = false, features = ["threads"]`, and its build script returns immediately when
+    `asm` is off — so the default build invokes no assembler and no C compiler:
+    `cargo build --release -p yosh --features wpd-simd`.
 - No rustfmt/clippy config, no toolchain pin; edition 2024 (uses let-chains). Standard `cargo fmt` / `cargo clippy`.
 - Release builds are GUI-subsystem on Windows (`#![cfg_attr(not(debug_assertions), windows_subsystem="windows")]`),
   so no console on double-click; `main.rs::reattach_console()` rebinds stdio to the parent console when
@@ -78,13 +84,14 @@ scripts/flipbench.ps1 -Base <ref> -Book "<book>" [-LibraryRoot "<dir>"]         
   (parallel reads), `RarSource` + `SevenzSource` (sequential formats: a reader thread decompresses into
   an in-memory map, then reads are served from there).
 - **Decode + HQ downscale**: the primitives live in `yosh-image` (`decode.rs` magic-byte routing to
-  png / jpeg-decoder / jxl-oxide / psd / image; `resize.rs`; `tone.rs`; `icc.rs`), and the engine's
+  png / zune-jpeg (incl. CMYK + Adobe YCCK) / jxl-oxide (CMYK via moxcms) / psd / wpd (WebP) / image; `resize.rs`; `tone.rs`; `icc.rs`), and the engine's
   `decode.rs` composes them into the display pipeline (exact targets, LQ tier, animations, SR). The
   yosh-image decoders turn pages upright by EXIF Orientation (JPEG, PNG `eXIf`, WebP, TIFF; jxl-oxide
   does JPEG XL's), on every path including the LQ IDCT-scaled JPEG one, so `src_w`/`src_h` and
   `meta::probe` are the upright size; an untagged file decodes exactly as before. `decode::animation`
   tells animated GIF/WebP/APNG/JPEG XL/AVIF from stills by their headers (MangaJaNaiCLI copies those
-  instead of upscaling a frame; the engine's `is_multi_image` uses its WebP check). This
+  instead of upscaling a frame; the engine's `is_multi_image` uses its WebP check). `jpeg-decoder`
+  stays only for the LQ tier's reduced-size IDCT (`decode_jpeg_scaled`), which zune-jpeg lacks. This
   is subtle and deliberate:
   - **Grayscale path** downscales in **true linear light** (sRGB → 16-bit linear → Catmull-Rom resample →
     re-encode through the Dot Gain 20% curve in `tone.rs`). This is what kills halftone-screentone moiré;
@@ -334,8 +341,10 @@ scripts/flipbench.ps1 -Base <ref> -Book "<book>" [-LibraryRoot "<dir>"]         
   - **`render()`** is the per-frame heart: drain the pool, recompute+debounce the decode view
     (`update_decode_view`), build draw quads, draw pages, then the egui chrome. Re-read this before touching
     frame behavior.
-  - Input: keyboard → `Action` enum via `action_from()` → `apply_action()`. The keymap is the source of truth
-    for shortcuts (README/F1 help mirror it).
+  - Input: keyboard → `Action` enum via the data-driven `HotkeyMap` in `hotkeys.rs`
+    (`resolve()` replaces the old hard-coded `action_from()`) → `apply_action()`. The
+    map is the source of truth for shortcuts (README/F1 help derive from it), and is
+    user-customizable from the `⌨ Hotkeys` page (persisted in `Settings.hotkeys`).
   - **Two reading modes** gated by `scroll_mode`: discrete page-flip (with `single`/two-page-spread `Layout`)
     vs continuous vertical scroll (anchor page + `top_offset`, `normalize()` rolls the anchor across bounds).
 - **`layout.rs`**: spread pairing math — single vs two-page, RTL/LTR, and the spread-pairing parity `offset`
@@ -351,7 +360,7 @@ scripts/flipbench.ps1 -Base <ref> -Book "<book>" [-LibraryRoot "<dir>"]         
 
 ### Self-update and Windows packaging
 - **`update.rs`**: a startup background thread checks the **public** GitHub Releases API of
-  `the-database/yosh` (the canonical repo; the old `yosh-rust` name 301-redirects). If newer, the top bar
+  `noaione/yosh` (this fork — `update.rs::REPO`; upstream is `the-database/yosh`). If newer, the top bar
   offers a one-click in-place update: download the platform asset, **validate it's a real executable
   (MZ/ELF magic) before** `self_replace`, then relaunch. Works for installed and portable builds.
 - **Windows icon/identity**: `build.rs` embeds `assets/yosh.ico` via `winresource` (Explorer/installer icon)
@@ -363,23 +372,40 @@ scripts/flipbench.ps1 -Base <ref> -Book "<book>" [-LibraryRoot "<dir>"]         
   rejects it. `main.rs` sets an explicit AppUserModelID that the installer shortcut must match.
 - **Installer**: `crates/yosh/installer/yosh.iss` (Inno Setup, per-user, no admin, optional file associations).
 
+## Fork conventions (noaione/yosh, branch `naoX`)
+
+This is a fork of `the-database/yosh`; `upstream` is that repo, `origin` the fork. Its additions sit
+on top of upstream's `main` — keep them as small as possible so upstream merges stay cheap (and don't
+run `cargo fmt` over upstream files: upstream is not rustfmt-clean, so it only adds diff noise).
+
+- **Fork-only features**: the data-driven `HotkeyMap` (`yosh/src/hotkeys.rs`; the AI profile chords
+  Shift/Ctrl+digit stay hard-wired in `app.rs::profile_chord`), jump-to-page (`J`), spine-shadow width,
+  start-at-first-page resume, colour-page detection (`DecodeOptions` — see below), zune-jpeg +
+  CMYK/YCCK decoding, CMYK JPEG XL, wpd WebP, and the Explorer thumbnail provider (`crates/yosh-thumbnail`,
+  which reads covers through `yosh_image::cover`).
+- **Colour detection**: `engine/decode.rs::DecodeOptions { color_detection }` (`Off` / `Traditional` /
+  `Ml` = OGSOV / `Ogsox`) decides whether a colour-stored opaque page collapses onto the gray path. It is
+  a *runtime* setting of the pool (`DecodePool::set_decode_options`, via `Reader::set_decode_options`);
+  every place that builds a pool for a new volume re-applies `reader.decode_options`. The ML models
+  live in `crates/mangacolor`, behind the engine's `mangacolor` feature, and only embed weights when
+  `ogsov_weights.npz` / `ogsox_*` exist there (CI fetches them from the `MANGACOLOR_WEIGHTS_URL` secret via
+  `.github/actions/fetch-weights`); without them ML modes report "unavailable" and keep colour.
+- **Versions** are `<upstream version>-nao.<n>` (e.g. `0.11.3-nao.1`); the installer's four-part Windows
+  version is derived from it in `release.yml`.
+- **Commits**: author with the git identity configured in the checkout, no `Co-Authored-By` trailer.
+
 ## Release process (project-specific — follow exactly)
 
-- **Commit authorship**: author/committer **must** be
-  `the-database <25811902+the-database@users.noreply.github.com>`, and **no `Co-Authored-By` trailer**
-  (this overrides the default Claude Code trailer). Use
-  `git -c user.name="the-database" -c user.email="25811902+the-database@users.noreply.github.com" commit ...`.
 - **To cut a release**: bump `version` in `crates/yosh/Cargo.toml`, commit, then
-  `git tag -a vX.Y.Z -m "..."`. Push `main` and the tag as **two separate commands**
-  (`git push origin main` then `git push origin vX.Y.Z`). The tag **must** match the
+  `git tag -a vX.Y.Z-nao.N -m "..."`. Push `naoX` and the tag as **two separate commands**
+  (`git push origin naoX` then `git push origin vX.Y.Z-nao.N`). The tag **must** match the
   `Cargo.toml` version — CI fails the release build otherwise (see below), so don't
   tag without bumping.
-- **CI** (`.github/workflows/release.yml`) builds + publishes a GitHub Release (Windows installer + portable
-  zip + bare exe, and the Linux binary) **only on `v*` tags**. `workflow_dispatch` builds artifacts **without**
-  releasing. Pushing to `main` alone runs **no** CI. **Be sparing with CI runs** — don't tag/dispatch to "test";
-  validate locally first.
-- A release's last job (`notify-downstream.yml`) asks MangaJaNaiCLI to re-pin yosh-image to the tagged
-  commit; its bump PR opens only if `crates/yosh-image` changed. Needs the `JANAI_BUMP_TOKEN` secret,
-  as does `bump-pins.yml` (the MangaJaNaiCLI bump PRs here).
+- **CI** (`.github/workflows/release.yml`) builds Windows (installer + portable zip with the thumbnail
+  DLL + bare exe), Linux, macOS arm64 and the Android APK on every push to `naoX` and on `workflow_dispatch`
+  as **artifacts only**, and additionally publishes a GitHub Release on `v*` tags. `ci.yml` runs clippy +
+  tests on `main`/`naoX`. **Be sparing with CI runs** — validate locally first.
+- `bump-pins.yml` (manual here) opens the MangaJaNaiCLI re-pin PRs; it needs the `JANAI_BUMP_TOKEN` secret.
+  Upstream's `notify-downstream.yml` (re-pinning yosh-image in MangaJaNaiCLI) is not part of this fork.
 - The version string the app reports (CLI `--version`, F1 help, self-update compare) comes from
   `CARGO_PKG_VERSION`, so the `Cargo.toml` bump is the single source of truth.

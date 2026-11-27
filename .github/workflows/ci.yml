@@ -6,9 +6,9 @@ name: ci
 # the AVIF feature is exercised by the release build.
 on:
   push:
-    branches: [main]
+    branches: [main, naoX]
   pull_request:
-    branches: [main]
+    branches: [main, naoX]
 
 permissions:
   contents: read
@@ -29,6 +29,12 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+
+      # Embeds the ML models when the weights secret exists, so their tests run here
+      # instead of skipping; without it (forks, PRs) the step only warns.
+      - uses: ./.github/actions/fetch-weights
+        with:
+          url: ${{ secrets.MANGACOLOR_WEIGHTS_URL }}
 
       # Workspace is clippy-clean; keep it that way.
       - name: Clippy
