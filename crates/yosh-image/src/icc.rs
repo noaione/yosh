@@ -129,3 +129,43 @@ pub fn to_srgb_rgba(profile: &[u8], rgba: &mut [u8]) {
     };
     xfm.apply(rgba);
 }
+
+/// Fallible CMYK8 → sRGB RGB8 conversion via qcms. `cmyk` holds conventional
+/// CMYK samples (0 = no ink, 255 = full ink) and `rgb` receives the converted
+/// pixels. Returns a descriptive error when the profile can't be parsed, qcms
+/// can't build a transform (e.g. a CMYK profile without a usable A2B table), or
+/// the buffer lengths are inconsistent — the caller falls back to a generic
+/// conversion. Lengths are validated before conversion because qcms's
+/// `Transform::convert` panics on mismatched buffers.
+pub fn cmyk_to_srgb_rgb8(profile: &[u8], cmyk: &[u8], rgb: &mut [u8]) -> Result<(), String> {
+    let n = cmyk.len() / 4;
+    if !cmyk.len().is_multiple_of(4) {
+        return Err(format!(
+            "cmyk icc: incomplete CMYK pixels ({} bytes)",
+            cmyk.len()
+        ));
+    }
+    if rgb.len() != n * 3 {
+        return Err(format!(
+            "cmyk icc: destination {} bytes for {n} CMYK pixels (need {})",
+            rgb.len(),
+            n * 3
+        ));
+    }
+    let Some(input) = qcms::Profile::new_from_slice(profile, false) else {
+        return Err("cmyk icc: unparsable profile".into());
+    };
+    let mut output = qcms::Profile::new_sRGB();
+    output.precache_output_transform();
+    let Some(xfm) = qcms::Transform::new_to(
+        &input,
+        &output,
+        qcms::DataType::CMYK,
+        qcms::DataType::RGB8,
+        qcms::Intent::Perceptual,
+    ) else {
+        return Err("cmyk icc: unsupported profile (no usable A2B table)".into());
+    };
+    xfm.convert(cmyk, rgb);
+    Ok(())
+}

@@ -1,8 +1,8 @@
 //! Decode page/image bytes to full-resolution 8-bit pixels.
 //!
-//! Routes by magic bytes: PNG → `png`, JPEG → `jpeg-decoder`, JPEG XL →
-//! `jxl-oxide`, PSD → `psd`, everything else → the `image` crate (WebP, GIF,
-//! BMP, TIFF, AVIF with the `avif` feature, …). All pure Rust. Results are
+//! Routes by magic bytes: PNG → `png`, JPEG → `zune-jpeg` (CMYK / YCCK included),
+//! JPEG XL → `jxl-oxide`, PSD → `psd`, WebP → `wpd`, everything else → the `image`
+//! crate (GIF, BMP, TIFF, AVIF with the `avif` feature, …). All pure Rust. Results are
 //! normalized to one gray channel or RGBA8 (16-bit sources come back 8-bit), and
 //! turned upright by the file's EXIF Orientation (JPEG, PNG `eXIf`, WebP, TIFF;
 //! JPEG XL applies its own orientation in `jxl-oxide`).
@@ -14,8 +14,10 @@
 //! [`decode_jpeg_scaled`]) are what yosh's display pipeline builds on.
 
 use image::ImageDecoder;
+use wpd::{api::Decoder as WebPDecoder, image::Format as WebpImageFormat, options::Options as WebPOptions};
 
 use crate::icc;
+use crate::ycck::to_rgba as ycck_to_rgba;
 
 const PNG_SIG: [u8; 4] = [0x89, 0x50, 0x4E, 0x47];
 
@@ -151,61 +153,213 @@ fn decode_png(bytes: &[u8], keep_alpha: bool) -> Result<Decoded, String> {
 }
 
 fn decode_jpeg(bytes: &[u8]) -> Result<Decoded, String> {
-    use jpeg_decoder::PixelFormat;
-    let mut d = jpeg_decoder::Decoder::new(std::io::Cursor::new(bytes));
-    // Peek at the headers before decoding: a 4-component JPEG (CMYK, or Adobe's
-    // YCCK) goes to the `image` crate instead. Its JPEG backend is zune-jpeg, which
-    // converts *both* Adobe transforms to RGB during decode; `jpeg-decoder` only
-    // hands back raw CMYK32 that we'd have to convert (and ink-profile) ourselves.
-    // Reading the info first and then decoding on the same decoder is supported —
-    // the decode resumes from the already-parsed frame rather than re-parsing.
-    d.read_info().map_err(|e| format!("jpeg read_info: {e}"))?;
-    if d.info().map(|i| i.pixel_format) == Some(PixelFormat::CMYK32) {
-        return decode_other(bytes);
-    }
-    let orientation = exif_orientation(d.exif_data());
-    let pixels = d.decode().map_err(|e| format!("jpeg decode: {e}"))?;
+    use zune_jpeg::{
+        JpegDecoder,
+        zune_core::{bytestream::ZCursor, colorspace::ColorSpace},
+    };
+
+    let mut d = JpegDecoder::new(ZCursor::new(bytes));
+    d.decode_headers().map_err(|e| format!("jpeg read_info: {e}"))?;
     let info = d.info().ok_or("jpeg: no info")?;
-    let (w, h) = (info.width as u32, info.height as u32);
+    let input = d.input_colorspace().ok_or("jpeg: no colorspace")?;
+    let (w, h) = (u32::from(info.width), u32::from(info.height));
+    let orientation = exif_orientation(d.exif().map(Vec::as_slice));
+    let (output, gray) = match input {
+        ColorSpace::Luma => (ColorSpace::Luma, true),
+        ColorSpace::CMYK => (ColorSpace::CMYK, false),
+        // zune-jpeg's YCCK -> RGB conversion inverts the colour channels
+        // (`(255 - rgb) * k`), which turns an Adobe YCCK page into its negative.
+        // Ask for the raw four samples instead and convert them below, where the
+        // Adobe convention (K inverted: 255 = no black ink) is explicit.
+        ColorSpace::YCCK => (ColorSpace::YCCK, false),
+        // Other color JPEGs use RGB output so their samples are normalized.
+        _ => (ColorSpace::RGB, false),
+    };
+    d.set_options(d.options().jpeg_set_out_colorspace(output));
     let icc = d.icc_profile();
-    let decoded = match info.pixel_format {
-        PixelFormat::L8 => (w, h, true, pixels, icc),
-        PixelFormat::RGB24 => (w, h, false, rgb_to_rgba(&pixels, w, h), icc),
-        other => return Err(format!("jpeg: unsupported pixel format {other:?}")),
+    let pixels = d.decode().map_err(|e| format!("jpeg decode: {e}"))?;
+    let n = (w as usize) * (h as usize);
+    let want = if gray { n } else if matches!(output, ColorSpace::RGB) { n * 3 } else { n * 4 };
+    if pixels.len() != want {
+        return Err(format!("jpeg: buffer {} bytes for {w}x{h} ({n} px), expected {want}", pixels.len()));
+    }
+
+    let decoded = if gray {
+        (w, h, true, pixels, icc)
+    } else if input == ColorSpace::YCCK {
+        // Adobe YCCK: the first three samples are the display colour's YCbCr and
+        // K is inverted (255 = no black ink), so display = YCbCr->RGB scaled by
+        // K/255. Its CMYK ICC profile does not describe the RGB samples.
+        (w, h, false, ycck_to_rgba(&pixels), None)
+    } else if input == ColorSpace::CMYK {
+        let mut cmyk = pixels;
+        // ICC transforms and the generic fallback both expect conventional ink.
+        if jpeg_uses_adobe_inverted_cmyk(bytes) {
+            invert_cmyk(&mut cmyk);
+        }
+        let rgba = icc
+            .as_deref()
+            .filter(|p| icc::is_cmyk(p))
+            .and_then(|p| cmyk_icc_to_rgba(p, &cmyk, w, h))
+            .unwrap_or_else(|| cmyk_fallback_to_rgba(&cmyk, false));
+        (w, h, false, rgba, None)
+    } else {
+        (w, h, false, rgb_to_rgba(&pixels, w, h), icc)
     };
     Ok(oriented(decoded, orientation))
 }
 
-/// Decode JPEG XL via the pure-Rust `jxl-oxide`. Renders the first frame (ignores
-/// animation), already turned upright by the codestream's orientation (`width()`/
-/// `height()` are the oriented size; an Exif box's Orientation is ignored, as the
-/// JPEG XL spec says), and normalizes to the same gray/RGBA8 + ICC contract as the others;
-/// jxl-oxide hands back samples in the image's own color space plus its embedded
-/// ICC, so the downstream qcms→sRGB step (in `decode_and_downscale`) color-manages
-/// it exactly like JPEG/PNG.
+/// Invert CMYK samples in place (`v = 255 - v`).
+fn invert_cmyk(buf: &mut [u8]) {
+    for v in buf {
+        *v = 255 - *v;
+    }
+}
+
+/// True when the JPEG declares Adobe APP14 transform 0 (inverted CMYK samples).
+fn jpeg_uses_adobe_inverted_cmyk(bytes: &[u8]) -> bool {
+    let mut i = 2;
+    while i + 4 <= bytes.len() {
+        if bytes[i] == 0xFF && bytes[i + 1] == 0xEE {
+            let len = u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]) as usize;
+            let payload = bytes.get(i + 4..i + 4 + len.saturating_sub(2));
+            if let Some(p) = payload
+                && p.len() >= 12
+                && &p[..5] == b"Adobe"
+            {
+                // Payload: "Adobe" + version(2) + flags0(2) + flags1(2) + transform(1).
+                return p[11] == 0;
+            }
+            i += 2 + len;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+/// Generic fallback for CMYK JPEGs without a usable embedded profile: convert
+/// conventional-ink samples to opaque RGBA8 with the classic ink model
+/// (poppler's `cmyk2rgb`): `R = (255 − C)·(255 − K)/255` — white paper stays
+/// white, full black stays black, pure inks keep their expected RGB hues.
+/// For YCCK the RGB channels are display colors decoded from YCbCr (not ink),
+/// so only the K factor applies: `R = R_disp·(255 − K)/255`.
+///
+/// This is a deterministic approximate display conversion — an untagged CMYK
+/// image has no uniquely correct appearance (it depends on the printing
+/// condition), so we define one. Division uses the fast `(t + (t >> 8)) >> 8`
+/// ≈ t/255 trick (exact to ±1, like poppler); u32 math cannot overflow
+/// (`c·nk + 128 ≤ 65153`) and `nk − div ≥ 0`, so no clamping is needed.
+fn cmyk_fallback_to_rgba(ink: &[u8], ycck: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(ink.len());
+    for px in ink.as_chunks::<4>().0 {
+        let (c, m, y, k) = (px[0] as u32, px[1] as u32, px[2] as u32, px[3] as u32);
+        let nk = 255 - k;
+        let scale = |v: u32| {
+            let t = v * nk + 128;
+            (t + (t >> 8)) >> 8
+        };
+        if ycck {
+            out.extend_from_slice(&[scale(c) as u8, scale(m) as u8, scale(y) as u8, 255]);
+        } else {
+            out.extend_from_slice(&[
+                (nk - scale(c)) as u8,
+                (nk - scale(m)) as u8,
+                (nk - scale(y)) as u8,
+                255,
+            ]);
+        }
+    }
+    out
+}
+
+/// Convert conventional CMYK8 via an embedded ICC to opaque sRGB RGBA8. None
+/// when the profile or qcms transform is unusable — the caller falls back to
+/// the generic conversion.
+fn cmyk_icc_to_rgba(profile: &[u8], cmyk: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
+    let n = (w as usize) * (h as usize);
+    let mut rgb = vec![0u8; n * 3];
+    icc::cmyk_to_srgb_rgb8(profile, cmyk, &mut rgb).ok()?;
+    Some(rgb_to_rgba(&rgb, w, h))
+}
+
+/// Decode JPEG XL via the pure-Rust `jxl-oxide` (with the pure-Rust `moxcms`
+/// CMS enabled for CMYK sources). Renders the first frame (ignores animation)
+/// and normalizes to the same gray/RGBA8 + ICC contract as the others.
+///
+/// CMYK and CMYKA sources are profile-described (an embedded CMYK ICC), which
+/// jxl-oxide's basic color path cannot process — we request an sRGB color
+/// encoding with perceptual intent before rendering, so jxl-oxide + moxcms
+/// convert CMYK → sRGB while samples are still floating point (avoiding a
+/// CMYK8 round trip). Non-CMYK images render in their own encoding and keep the
+/// original ICC for the downstream qcms → sRGB step, exactly like JPEG/PNG.
 fn decode_jxl(bytes: &[u8], keep_alpha: bool) -> Result<Decoded, String> {
-    use jxl_oxide::{JxlImage, PixelFormat};
-    let image = JxlImage::builder()
+    use jxl_oxide::{EnumColourEncoding, JxlImage, PixelFormat, RenderingIntent};
+    let mut image = JxlImage::builder()
         .read(std::io::Cursor::new(bytes))
         .map_err(|e| format!("jxl read: {e}"))?;
     let (w, h) = (image.width(), image.height());
-    let icc = image.original_icc().map(<[u8]>::to_vec);
+    // The *source* pixel format, captured before any color-encoding request
+    // (pixel_format() reflects the requested encoding).
     let fmt = image.pixel_format();
-    let render = image.render_frame(0).map_err(|e| format!("jxl render: {e}"))?;
-    let fb = render.image_all_channels(); // interleaved f32, len = w*h*channels
-    let buf = fb.buf();
-    let ch = fb.channels();
+    let is_cmyk = matches!(fmt, PixelFormat::Cmyk | PixelFormat::Cmyka);
+    let icc = image.original_icc().map(<[u8]>::to_vec);
+    if is_cmyk {
+        image.request_color_encoding(EnumColourEncoding::srgb(RenderingIntent::Perceptual));
+    }
+    // A CMYK JXL without a usable embedded CMYK ICC fails here with the CMS
+    // error surfaced by the render (a descriptive failure, not a silent
+    // fallback: JXL CMYK is explicitly profile-described).
+    let render = image
+        .render_frame(0)
+        .map_err(|e| format!("jxl{} render: {e}", if is_cmyk { " cmyk" } else { "" }))?;
+    // `stream()` yields only the display channels (color + black when still
+    // CMYK + alpha when present) — unrelated extra channels (spot colors,
+    // depth, …) never corrupt the stride. After the sRGB request a CMYK(A)
+    // source streams RGB(A): the black channel is folded into RGB by the CMS.
+    let mut stream = render.stream();
+    let ch = stream.channels();
+    let expect = match fmt {
+        PixelFormat::Gray => 1,
+        PixelFormat::Graya => 2,
+        PixelFormat::Rgb | PixelFormat::Cmyk => 3,
+        PixelFormat::Rgba | PixelFormat::Cmyka => 4,
+    };
+    if ch != expect {
+        return Err(format!(
+            "jxl: stream has {ch} channels, expected {expect} for {fmt:?}"
+        ));
+    }
+    let n = (w as usize) * (h as usize);
+    let mut samples = vec![0f32; n * expect as usize];
+    let mut got = 0;
+    loop {
+        let k = stream.write_to_buffer(&mut samples[got..]);
+        if k == 0 {
+            break;
+        }
+        got += k;
+    }
+    if got != samples.len() {
+        return Err(format!(
+            "jxl: stream wrote {got} of {} samples",
+            samples.len()
+        ));
+    }
     // jxl-oxide samples are f32 (≈[0,1] for SDR); clamp handles any HDR overshoot.
     let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-    match fmt {
+    match expect {
         // 1ch gray — map straight through.
-        PixelFormat::Gray => Ok((w, h, true, buf.iter().map(|&v| to_u8(v)).collect(), icc)),
+        1 => Ok((w, h, true, samples.iter().map(|&v| to_u8(v)).collect(), icc)),
         // Gray+alpha, kept: expand to straight RGBA.
-        PixelFormat::Graya if keep_alpha => Ok((
+        2 if keep_alpha => Ok((
             w,
             h,
             false,
-            buf.chunks_exact(ch)
+            samples
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .flat_map(|px| {
                     let (g, a) = (to_u8(px[0]), to_u8(px[1]));
                     [g, g, g, a]
@@ -214,24 +368,36 @@ fn decode_jxl(bytes: &[u8], keep_alpha: bool) -> Result<Decoded, String> {
             icc,
         )),
         // Gray+alpha — drop alpha to match the 1ch gray contract (like `ga_to_gray`).
-        PixelFormat::Graya => {
-            Ok((w, h, true, buf.chunks_exact(ch).map(|px| to_u8(px[0])).collect(), icc))
-        }
-        // RGB → RGBA8 (opaque).
-        PixelFormat::Rgb => {
-            let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
-            for (px, out) in buf.chunks_exact(ch).zip(pixels.as_chunks_mut::<4>().0) {
+        2 => Ok((
+            w,
+            h,
+            true,
+            samples
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|px| to_u8(px[0]))
+                .collect(),
+            icc,
+        )),
+        // RGB(A) → RGBA8. CMYK(A) sources converted to sRGB here must not
+        // return the original CMYK profile as though it described the RGB
+        // pixels (the downstream qcms path would corrupt them) — no profile
+        // means "treat as sRGB".
+        ch @ (3 | 4) => {
+            let mut pixels = vec![0u8; n * 4];
+            for (px, out) in samples
+                .chunks_exact(ch as usize)
+                .zip(pixels.as_chunks_mut::<4>().0)
+            {
                 out[0] = to_u8(px[0]);
                 out[1] = to_u8(px[1]);
                 out[2] = to_u8(px[2]);
-                out[3] = 255;
+                out[3] = if ch == 4 { to_u8(px[3]) } else { 255 };
             }
-            Ok((w, h, false, pixels, icc))
+            Ok((w, h, false, pixels, if is_cmyk { None } else { icc }))
         }
-        // Already interleaved RGBA — map straight through.
-        PixelFormat::Rgba => Ok((w, h, false, buf.iter().map(|&v| to_u8(v)).collect(), icc)),
-        // CMYK(A) would need a CMS we don't enable; effectively never occurs for manga.
-        other => Err(format!("jxl: unsupported pixel format {other:?}")),
+        _ => unreachable!("channel count validated against the pixel format"),
     }
 }
 
@@ -245,6 +411,85 @@ fn decode_psd(bytes: &[u8]) -> Result<Decoded, String> {
     let (w, h) = (psd.width(), psd.height());
     // rgba() is the pre-composited final image: [R,G,B,A, …], len = w*h*4.
     Ok((w, h, false, psd.rgba(), None))
+}
+
+/// WebP signature: a RIFF container whose form type is `WEBP`.
+pub fn is_webp(bytes: &[u8]) -> bool {
+    bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP"
+}
+
+/// Copy a wpd [`Picture`](wpd::api::Picture)'s packed RGBA plane into a
+/// `width × height × 4` buffer. For the packed `Rgba` format `row` yields exactly
+/// `width * 4` tightly-packed bytes (no per-row padding).
+fn copy_webp_rgba(picture: &wpd::api::Picture<'_>) -> Result<(u32, u32, Vec<u8>), String> {
+    let w = u32::try_from(picture.width())
+        .map_err(|_| format!("wpd: negative width {}", picture.width()))?;
+    let h = u32::try_from(picture.height())
+        .map_err(|_| format!("wpd: negative height {}", picture.height()))?;
+    let mut pixels = Vec::with_capacity((w as usize) * (h as usize) * 4);
+    for y in 0..picture.rows(0) {
+        pixels.extend_from_slice(picture.row(0, y));
+    }
+    Ok((w, h, pixels))
+}
+
+/// Decode a WebP **still** with the pure-Rust `wpd` decoder (halidecx/wpd), which
+/// is markedly faster than the `image`/libwebp path. Always normalized to RGBA8
+/// (WebP has no single-channel storage); the color detection downstream can still
+/// collapse a visually-gray page to the gray path. The ICCP chunk, if any, is
+/// returned so a tagged WebP color-manages to sRGB like the other formats.
+fn decode_webp(bytes: &[u8]) -> Result<Decoded, String> {
+    let mut decoder = WebPDecoder::new();
+    decoder
+        .set_format(WebpImageFormat::Rgba)
+        .map_err(|e| format!("wpd format error: {e}"))?;
+    decoder
+        .set_options(WebPOptions::default())
+        .map_err(|e| format!("wpd options error: {e}"))?;
+    decoder
+        .open(bytes)
+        .map_err(|e| format!("wpd open error: {e}"))?;
+
+    // Read metadata before borrowing the decoder for the frame; `metadata`
+    // returns a slice tied to `&mut self`, so copy it out immediately.
+    let icc_profile = decoder
+        .metadata(wpd::api::Metadata::Iccp)
+        .map(<[u8]>::to_vec);
+    let orientation = webp_orientation(decoder.metadata(wpd::api::Metadata::Exif));
+
+    // `next_frame` borrows the decoder; copy the pixels out before it drops.
+    let picture = decoder
+        .next_frame()
+        .map_err(|e| format!("wpd decode error: {e}"))?
+        .ok_or("wpd: no frame decoded")?;
+    let (w, h, pixels) = copy_webp_rgba(&picture)?;
+
+    // webp can't be "gray"
+    Ok(oriented((w, h, false, pixels, icc_profile), orientation))
+}
+
+/// The EXIF Orientation in a WebP `EXIF` chunk, which some encoders prefix with the
+/// JPEG-style `Exif\0\0` marker and others don't.
+fn webp_orientation(exif: Option<&[u8]>) -> u8 {
+    exif_orientation(exif.map(|e| e.strip_prefix(b"Exif\0\0").unwrap_or(e)))
+}
+
+/// Every frame of a WebP as full-canvas RGBA8 (blend + dispose already applied by
+/// wpd's composited mode) with its duration in ms; a still is one frame.
+pub fn webp_frames(bytes: &[u8]) -> Result<Vec<(u32, u32, Vec<u8>, u32)>, String> {
+    let mut decoder = WebPDecoder::new();
+    decoder.set_format(WebpImageFormat::Rgba).map_err(|e| format!("wpd format error: {e}"))?;
+    decoder.set_options(WebPOptions::default()).map_err(|e| format!("wpd options error: {e}"))?;
+    decoder.open(bytes).map_err(|e| format!("wpd open error: {e}"))?;
+    let mut out = Vec::new();
+    while let Some(picture) = decoder.next_frame().map_err(|e| format!("wpd frame error: {e}"))? {
+        let (w, h, pixels) = copy_webp_rgba(&picture)?;
+        out.push((w, h, pixels, u32::try_from(picture.duration()).unwrap_or(0)));
+    }
+    if out.is_empty() {
+        return Err("webp: animation decoded no frames".into());
+    }
+    Ok(out)
 }
 
 fn decode_other(bytes: &[u8]) -> Result<Decoded, String> {
@@ -303,9 +548,10 @@ pub fn decode_jpeg_scaled(bytes: &[u8], target_h: u32) -> Result<(Decoded, (u32,
     let mut d = jpeg_decoder::Decoder::new(std::io::Cursor::new(bytes));
     d.read_info().map_err(|e| format!("jpeg read_info: {e}"))?;
     let info = d.info().ok_or("jpeg: no info")?;
-    // 4-component (CMYK / YCCK) JPEGs go to the `image` crate, as in `decode_jpeg`.
+    // 4-component (CMYK / YCCK) JPEGs take the full `decode_jpeg` path, which owns
+    // their ink/ICC conversion (jpeg-decoder only yields raw CMYK samples).
     if info.pixel_format == PixelFormat::CMYK32 {
-        let d = decode_other(bytes)?;
+        let d = decode_jpeg(bytes)?;
         let src = (d.0, d.1);
         return Ok((d, src));
     }
@@ -350,6 +596,8 @@ fn decode_raw_with(bytes: &[u8], keep_alpha: bool) -> Result<Decoded, String> {
         decode_jxl(bytes, keep_alpha)
     } else if bytes.starts_with(b"8BPS") {
         decode_psd(bytes)
+    } else if is_webp(bytes) {
+        decode_webp(bytes)
     } else {
         decode_other(bytes)
     }
@@ -380,6 +628,12 @@ pub fn exif_orientation_of(bytes: &[u8]) -> u8 {
         exif_orientation(d.exif_data())
     } else if is_jxl(bytes) || bytes.starts_with(b"8BPS") {
         1
+    } else if is_webp(bytes) {
+        let mut d = WebPDecoder::new();
+        if d.open(bytes).is_err() {
+            return 1;
+        }
+        webp_orientation(d.metadata(wpd::api::Metadata::Exif))
     } else {
         image::ImageReader::new(Cursor::new(bytes))
             .with_guessed_format()
@@ -462,9 +716,7 @@ pub fn animation(bytes: &[u8]) -> Option<Animation> {
     if bytes.starts_with(b"GIF8") {
         gif_frames_over_one(bytes).then_some(Animation::Gif)
     } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(bytes))
-            .is_ok_and(|d| d.has_animation())
-            .then_some(Animation::Webp)
+        wpd::api::info(bytes).is_ok_and(|i| i.is_animation).then_some(Animation::Webp)
     } else if bytes.starts_with(&PNG_SIG) {
         (apng_frames(bytes) > 1).then_some(Animation::Apng)
     } else if is_jxl(bytes) {
@@ -731,7 +983,10 @@ mod tests {
 
             let ((sw, sh, _, px, _), src) = decode_jpeg_scaled(&bytes, h.max(w)).unwrap();
             assert_eq!((sw, sh, src), (ow, oh, (ow, oh)), "orientation {o}: scaled path at full size");
-            assert!(px == want);
+            // The LQ path is jpeg-decoder, the full path zune-jpeg: same picture, but
+            // their IDCT / chroma upsampling round differently.
+            let max_diff = px.iter().zip(&want).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            assert!(max_diff <= 8, "orientation {o}: scaled pixels differ by {max_diff}");
         }
         // The IDCT scale goes by the upright height: 400x200 stored, 200x400 upright,
         // a 100 px target takes the 2/8 scale (a 50x100 buffer), not 4/8.
@@ -873,5 +1128,253 @@ mod tests {
 
         assert_eq!(animation(&jpeg(2, 2, &gradient(2, 2), None)), None);
         assert_eq!(animation(b""), None);
+    }
+}
+
+/// CMYK / YCCK / CMYK-JXL / WebP-via-wpd coverage. Fixtures live in `testdata/` and
+/// are generated by `testdata/make_fixtures.py`.
+#[cfg(test)]
+mod cmyk_tests {
+    use super::*;
+
+    macro_rules! fixture {
+        ($name:literal) => {
+            include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/", $name))
+        };
+    }
+
+    /// The 4×4 grid of conventional-CMYK patches in the `cmyk_*.jpg`/`cmyk*.jxl`
+    /// fixtures, plus each patch's sRGB reference: lcms2 (Pillow ImageCms,
+    /// USWebCoatedSWOP, perceptual intent) printed by the generator script.
+    const CMY: &[(u8, u8, u8, u8, [u8; 3])] = &[
+        (0, 0, 0, 0, [255, 255, 255]),
+        (0, 0, 0, 255, [35, 31, 32]),
+        (255, 0, 0, 0, [0, 174, 239]),
+        (0, 255, 0, 0, [236, 0, 140]),
+        (0, 0, 255, 0, [255, 242, 0]),
+        (255, 255, 0, 0, [46, 48, 146]),
+        (255, 0, 255, 0, [0, 166, 80]),
+        (0, 255, 255, 0, [237, 28, 36]),
+        (64, 48, 48, 0, [191, 193, 194]),
+        (128, 96, 96, 0, [139, 146, 149]),
+        (192, 144, 144, 0, [90, 111, 115]),
+        (32, 32, 32, 160, [107, 105, 106]),
+        (255, 192, 64, 32, [4, 74, 124]),
+        (64, 128, 192, 48, [164, 116, 72]),
+        (16, 240, 32, 0, [224, 46, 131]),
+        (200, 200, 200, 40, [80, 71, 69]),
+    ];
+
+    /// Index of patch `i`'s center pixel in the 64×64 fixture buffers (16px
+    /// patches, 4×4 grid).
+    fn patch_center(i: usize) -> usize {
+        ((i / 4) * 16 + 8) * 64 + (i % 4) * 16 + 8
+    }
+
+    /// Per-channel tolerance vs the lcms2 references: qcms and moxcms differ from
+    /// Little CMS in interpolation/intent handling and the lossy fixtures add codec
+    /// error; the tests assert the colors are visibly right, not pixel-identical.
+    const CMS_TOLERANCE: i32 = 16;
+
+    fn rgba_at(rgba: &[u8], px: usize) -> [u8; 4] {
+        [rgba[px * 4], rgba[px * 4 + 1], rgba[px * 4 + 2], rgba[px * 4 + 3]]
+    }
+
+    fn near(expected: [u8; 3], got: [u8; 4], tol: i32) -> bool {
+        (0..3).all(|c| (expected[c] as i32 - got[c] as i32).abs() <= tol)
+    }
+
+    fn color_64(bytes: &[u8]) -> Image {
+        let img = decode(bytes).unwrap();
+        assert_eq!((img.w, img.h, img.channels), (64, 64, 4));
+        assert_eq!(img.pixels.len(), 64 * 64 * 4);
+        img
+    }
+
+    /// White stays white, black stays black, cyan stays blue-ish (an inverted
+    /// conversion would make it red-ish).
+    fn assert_not_inverted(img: &Image, tol: i32) {
+        let white = rgba_at(&img.pixels, patch_center(0));
+        let black = rgba_at(&img.pixels, patch_center(1));
+        let cyan = rgba_at(&img.pixels, patch_center(2));
+        assert!(near([255, 255, 255], white, tol), "white: {white:?}");
+        assert!(near([0, 0, 0], black, tol), "black: {black:?}");
+        assert!(cyan[0] <= 32 && cyan[1] >= 224 && cyan[2] >= 224, "cyan: {cyan:?}");
+    }
+
+    #[test]
+    fn complemented_cmyk_fallback_maps_expected_colors() {
+        // CMYK inputs are conventional ink samples (0 = no ink); `ycck` marks the
+        // case where the first three samples are display RGB rather than ink.
+        let cases: &[([u8; 4], bool, [u8; 4])] = &[
+            ([0, 0, 0, 0], false, [255, 255, 255, 255]),
+            ([0, 0, 0, 255], false, [0, 0, 0, 255]),
+            ([255, 0, 0, 0], false, [0, 255, 255, 255]),
+            ([0, 255, 0, 0], false, [255, 0, 255, 255]),
+            ([0, 0, 255, 0], false, [255, 255, 0, 255]),
+            ([128, 128, 128, 128], false, [63, 63, 63, 255]),
+            ([1, 1, 1, 0], false, [254, 254, 254, 255]),
+            ([100, 200, 150, 0], false, [155, 55, 105, 255]),
+            ([255, 255, 255, 0], true, [255, 255, 255, 255]),
+            ([0, 0, 0, 255], true, [0, 0, 0, 255]),
+            ([255, 128, 128, 128], true, [127, 64, 64, 255]),
+            ([255, 255, 255, 128], true, [127, 127, 127, 255]),
+        ];
+        for (input, ycck, want) in cases {
+            assert_eq!(&cmyk_fallback_to_rgba(input, *ycck)[..], &want[..], "fallback({input:?}, ycck={ycck})");
+        }
+    }
+
+    #[test]
+    fn ycck_samples_follow_the_adobe_convention() {
+        // (Y, Cb, Cr, K): display YCbCr and an inverted K → YCbCr->RGB scaled by K/255.
+        let cases: &[([u8; 4], [u8; 4])] = &[
+            ([255, 128, 128, 255], [255, 255, 255, 255]),
+            ([0, 128, 128, 0], [0, 0, 0, 255]),
+            ([179, 171, 1, 255], [1, 255, 255, 255]),
+            ([255, 128, 128, 128], [128, 128, 128, 255]),
+        ];
+        for (input, want) in cases {
+            assert_eq!(&ycck_to_rgba(input)[..], &want[..], "ycck_to_rgba({input:?})");
+        }
+    }
+
+    #[test]
+    fn icc_signatures_are_detected_safely() {
+        let sig = |s: &[u8]| {
+            let mut p = vec![0u8; 20];
+            p[16..20].copy_from_slice(s);
+            p
+        };
+        assert!(icc::is_cmyk(&sig(b"CMYK")));
+        assert!(!icc::is_cmyk(&sig(b"RGB ")));
+        assert!(icc::is_gray(&sig(b"GRAY")));
+        // Truncated / empty profiles are rejected without panicking.
+        assert!(!icc::is_cmyk(b""));
+        assert!(!icc::is_cmyk(&[0u8; 19]));
+        assert!(!icc::is_gray(&[0u8; 19]));
+        assert!(icc::is_cmyk(fixture!("USWebCoatedSWOP.icc")));
+    }
+
+    #[test]
+    fn qcms_cmyk_transform_matches_lcms_references() {
+        let profile = fixture!("USWebCoatedSWOP.icc");
+        let cmyk: Vec<u8> = CMY.iter().flat_map(|&(c, m, y, k, _)| [c, m, y, k]).collect();
+        let mut rgb = vec![0u8; CMY.len() * 3];
+        icc::cmyk_to_srgb_rgb8(profile, &cmyk, &mut rgb).unwrap();
+        for (i, (_, _, _, _, want)) in CMY.iter().enumerate() {
+            let got = [rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2], 255];
+            assert!(near(*want, got, CMS_TOLERANCE), "patch {i} ({:?}): qcms {got:?} vs lcms {want:?}", CMY[i]);
+        }
+    }
+
+    #[test]
+    fn cmyk_transform_rejects_bad_buffers() {
+        let profile = fixture!("USWebCoatedSWOP.icc");
+        let mut rgb = vec![0u8; 3];
+        assert!(icc::cmyk_to_srgb_rgb8(profile, &[0, 0, 0], &mut rgb).is_err());
+        let mut short = vec![0u8; 7];
+        assert!(icc::cmyk_to_srgb_rgb8(profile, &[0u8; 4], &mut short).is_err());
+        let mut long = vec![0u8; 4];
+        assert!(icc::cmyk_to_srgb_rgb8(profile, &[0u8; 4], &mut long).is_err());
+        assert!(icc::cmyk_to_srgb_rgb8(b"not a profile", &[0u8; 4], &mut rgb).is_err());
+    }
+
+    #[test]
+    fn cmyk_icc_jpeg_decodes_to_srgb() {
+        let img = color_64(fixture!("cmyk_icc.jpg"));
+        for (i, (_, _, _, _, want)) in CMY.iter().enumerate() {
+            let got = rgba_at(&img.pixels, patch_center(i));
+            assert!(near(*want, got, CMS_TOLERANCE), "icc jpeg patch {i}: got {got:?} vs lcms {want:?}");
+        }
+    }
+
+    #[test]
+    fn untagged_and_us_convention_cmyk_jpegs_use_the_generic_fallback() {
+        // Untagged (Adobe-inverted) and US-convention (no APP14, 0 = no ink) files
+        // both land on the same upright result.
+        assert_not_inverted(&color_64(fixture!("cmyk_untagged.jpg")), 8);
+        assert_not_inverted(&color_64(fixture!("cmyk_us.jpg")), 8);
+    }
+
+    #[test]
+    fn ycck_jpeg_decodes_through_the_ycck_kernel() {
+        assert_not_inverted(&color_64(fixture!("cmyk_ycck.jpg")), 12);
+    }
+
+    #[test]
+    fn cmyk_jpeg_scaled_lq_path_matches_full_decode() {
+        let (d, src) = decode_jpeg_scaled(fixture!("cmyk_ycck.jpg"), 16).unwrap();
+        assert_eq!(src, (64, 64));
+        assert_eq!((d.0, d.1), (64, 64), "CMYK has no reduced IDCT; full-size buffer");
+    }
+
+    #[test]
+    fn cmyk_jxl_decodes_through_moxcms() {
+        let img = color_64(fixture!("cmyk.jxl"));
+        for (i, (_, _, _, _, want)) in CMY.iter().enumerate() {
+            let got = rgba_at(&img.pixels, patch_center(i));
+            assert!(near(*want, got, CMS_TOLERANCE), "cmyk.jxl patch {i}: got {got:?} vs lcms {want:?}");
+        }
+    }
+
+    #[test]
+    fn cmyka_jxl_preserves_alpha() {
+        // Alpha is 0 on every 16th pixel and 255 elsewhere; `decode` keeps it straight.
+        let img = color_64(fixture!("cmyka.jxl"));
+        assert_eq!(rgba_at(&img.pixels, 0)[3], 0);
+        let opaque = rgba_at(&img.pixels, 1);
+        assert_eq!(opaque[3], 255);
+        assert!(near([255, 255, 255], opaque, CMS_TOLERANCE), "{opaque:?}");
+    }
+
+    #[test]
+    fn jxl_plain_formats_unchanged() {
+        // Gray stays single-channel; gray+alpha is kept by `decode` but dropped by `decode_raw`.
+        let gray = decode(fixture!("gray.jxl")).unwrap();
+        assert_eq!((gray.channels, gray.pixels.len()), (1, 64 * 64));
+        assert!((gray.pixels[0] as i32 - 128).abs() <= 3, "got {}", gray.pixels[0]);
+        let raw = decode_raw(fixture!("graya.jxl")).unwrap();
+        assert!(raw.2 && raw.3.len() == 64 * 64, "graya.jxl → 1ch gray via decode_raw");
+        assert_eq!(decode(fixture!("graya.jxl")).unwrap().channels, 4);
+        let blue = rgba_at(&color_64(fixture!("rgb.jxl")).pixels, 0);
+        assert!(near([0, 0, 255], blue, 8), "blue, opaque: {blue:?}");
+        // RGBA: alpha (an extra channel) must not corrupt the stride.
+        let rgba = color_64(fixture!("rgba.jxl"));
+        assert_eq!(rgba_at(&rgba.pixels, 0)[3], 0);
+        let opaque = rgba_at(&rgba.pixels, 1);
+        assert!(
+            (opaque[0] as i32 - 255).abs() <= 8 && (opaque[1] as i32) <= 8 && (opaque[2] as i32) <= 32 && opaque[3] == 255,
+            "opaque red, alpha intact: {opaque:?}"
+        );
+    }
+
+    #[test]
+    fn malformed_cmyk_jxl_errors_descriptively() {
+        let err = decode(&fixture!("cmyk.jxl")[..200]).expect_err("truncated cmyk jxl must not decode");
+        assert!(err.contains("jxl"), "descriptive jxl error, got: {err}");
+    }
+
+    #[test]
+    fn webp_still_decodes_via_wpd() {
+        let still = fixture!("webp_still.webp");
+        assert!(is_webp(still));
+        let img = decode(still).unwrap();
+        assert_eq!((img.w, img.h, img.channels), (8, 6, 4));
+        assert_eq!(&img.pixels[0..4], &[10, 20, 30, 255]);
+        assert_eq!(animation(still), None);
+    }
+
+    #[test]
+    fn webp_animation_decodes_via_wpd() {
+        let anim = fixture!("webp_anim.webp");
+        assert_eq!(animation(anim), Some(Animation::Webp));
+        let frames = webp_frames(anim).unwrap();
+        assert_eq!(frames.len(), 3, "all composited frames kept");
+        let first = |i: usize| [frames[i].2[0], frames[i].2[1], frames[i].2[2], frames[i].2[3]];
+        assert_eq!(first(0), [255, 0, 0, 255]);
+        assert_eq!(first(1), [0, 255, 0, 255]);
+        assert_eq!(first(2), [0, 0, 255, 255]);
+        assert!(frames.iter().all(|f| f.3 == 100), "100 ms delays");
     }
 }

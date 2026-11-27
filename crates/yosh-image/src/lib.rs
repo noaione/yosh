@@ -29,3 +29,5 @@ pub mod resize;
 pub mod source;
 pub mod tiles;
 pub mod tone;
+// Adobe YCCK -> RGBA8 (NEON/AVX2 kernels); an implementation detail of `decode`.
+mod ycck;
