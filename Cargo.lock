@@ -5663,6 +5663,7 @@ dependencies = [
  "windows",
  "windows-core",
  "yosh-engine",
+ "yosh-image",
  "zip",
 ]
 
