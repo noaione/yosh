@@ -18,18 +18,152 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use fast_image_resize::Resizer;
 use image::codecs::gif::GifDecoder;
-use image::codecs::webp::WebPDecoder;
 use image::AnimationDecoder;
 
 use crate::sr::{SrOutcome, SrSkip, Upscaler};
 use yosh_image::decode::{
     animation, color_manage, decode_jpeg_scaled, decode_raw, is_grayscale as rgba_is_grayscale, is_opaque,
-    premultiply_alpha, Animation, rgb_to_rgba, rgba_to_luma, rgba_to_rgb,
+    premultiply_alpha, Animation, rgb_to_rgba, rgba_to_luma, rgba_to_rgb, webp_frames,
 };
 /// How far from gray a colour page may be and still count as gray (the gray path,
 /// and the gray models when it is AI-upscaled): MangaJaNai GUI's default threshold.
 pub use yosh_image::decode::GRAYSCALE_THRESHOLD;
 use yosh_image::resize;
+
+/// Strategy used to decide whether a color-stored, opaque page should use the
+/// color path or be collapsed to luminance and use the grayscale path.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ColorDetection {
+    /// Skip color detection. Color-stored pages remain RGBA.
+    Off,
+    /// MangaJaNai-compatible channel-difference threshold.
+    #[default]
+    Traditional,
+    /// OGSOV ML ensemble (colourfulness histogram + five MLPs). If this build
+    /// has no embedded weights, conservatively retain color rather than
+    /// silently falling back to another strategy.
+    Ml,
+    /// OGSOX ML model (512² tiling + five attention heads). Better than OGSOV
+    /// when colour is sparse; same conservative fallback when weights are
+    /// missing.
+    Ogsox,
+}
+
+/// Decode behavior shared by direct callers and decode-pool workers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct DecodeOptions {
+    pub color_detection: ColorDetection,
+}
+
+/// Color-page classification attached to decoded output for info overlays.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ColorDetectionOutcome {
+    NotRun,
+    SourceGray,
+    Off,
+    Traditional {
+        is_color: bool,
+    },
+    Ogsov {
+        is_color: bool,
+        confidence: u8,
+    },
+    Ogsox {
+        is_color: bool,
+        confidence: u8,
+    },
+    /// No model ran because this build carries no ML weights.
+    MlUnavailable,
+    Transparent,
+}
+
+impl ColorDetectionOutcome {
+    fn is_color(self) -> Option<bool> {
+        match self {
+            Self::SourceGray => Some(false),
+            Self::Traditional { is_color }
+            | Self::Ogsov { is_color, .. }
+            | Self::Ogsox { is_color, .. } => Some(is_color),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            Self::NotRun => "not run".to_string(),
+            Self::SourceGray => "source grayscale · is_color: false".to_string(),
+            Self::Off => "off".to_string(),
+            Self::Traditional { is_color } => {
+                format!("traditional · is_color: {is_color}")
+            }
+            Self::Ogsov {
+                is_color,
+                confidence,
+            } => format!("OGSOV · is_color: {is_color} · confidence: {confidence}%"),
+            Self::Ogsox {
+                is_color,
+                confidence,
+            } => format!("OGSOX · is_color: {is_color} · confidence: {confidence}%"),
+            Self::MlUnavailable => "ML unavailable (weights missing)".to_string(),
+            Self::Transparent => "not run (transparent image)".to_string(),
+        }
+    }
+
+    /// User-facing label for the current UI language.
+    pub fn localized_label(self) -> String {
+        let t = crate::i18n::tr();
+        let state = |is_color| {
+            if is_color {
+                t.color_state_color
+            } else {
+                t.color_state_grayscale
+            }
+        };
+        match self {
+            Self::NotRun => t.info_detection_not_run.to_owned(),
+            Self::SourceGray => t.info_detection_source_gray.to_owned(),
+            Self::Off => t.off.to_owned(),
+            Self::Traditional { is_color } => (t.info_detection_traditional)(state(is_color)),
+            Self::Ogsov {
+                is_color,
+                confidence,
+            } => (t.info_detection_ogsov)(state(is_color), confidence),
+            Self::Ogsox {
+                is_color,
+                confidence,
+            } => (t.info_detection_ogsox)(state(is_color), confidence),
+            Self::MlUnavailable => t.info_detection_unavailable.to_owned(),
+            Self::Transparent => t.info_detection_transparent.to_owned(),
+        }
+    }
+}
+
+/// Whether this binary was built with the ML models and carries OGSOV weights,
+/// which is what [`ColorDetection::Ml`] needs.
+#[cfg(feature = "mangacolor")]
+pub fn ml_color_detection_available() -> bool {
+    mangacolor::ogsov_available()
+}
+
+/// [`ColorDetection::Ml`] cannot run: this build has no `mangacolor` feature
+/// (the thumbnail provider is built that way).
+#[cfg(not(feature = "mangacolor"))]
+pub fn ml_color_detection_available() -> bool {
+    false
+}
+
+/// Whether this binary was built with the ML models and carries OGSOX weights,
+/// which is what [`ColorDetection::Ogsox`] needs.
+#[cfg(feature = "mangacolor")]
+pub fn ogsox_color_detection_available() -> bool {
+    mangacolor::ogsox_available()
+}
+
+/// [`ColorDetection::Ogsox`] cannot run: this build has no `mangacolor` feature.
+#[cfg(not(feature = "mangacolor"))]
+pub fn ogsox_color_detection_available() -> bool {
+    false
+}
 
 /// GPU `max_texture_dimension_2d`, published by `gpu.rs` at startup. A decoded page
 /// can't exceed this in either dimension (it's one texture), so pages that would
@@ -107,6 +241,8 @@ pub struct DecodedImage {
     pub gray: bool,
     /// Which CPU resize path produced this image (for the info overlay).
     pub path: ResizePath,
+    /// Color classifier outcome, retained through GPU upload for info overlays.
+    pub color_detection: ColorDetectionOutcome,
     pub pixels: Vec<u8>,
 }
 
@@ -128,7 +264,82 @@ pub fn to_rgba_image(img: DecodedImage) -> DecodedImage {
         src_h: img.src_h,
         gray: false,
         path: img.path,
+        color_detection: img.color_detection,
         pixels,
+    }
+}
+
+/// Run OGSOV on a decoded page, or report that no model can answer.
+///
+/// The models live behind the `mangacolor` feature: when it is off (as in the
+/// thumbnail provider) this is a compile-time `MlUnavailable`, so neither the
+/// crate nor its embedded weights are part of that build.
+#[cfg(feature = "mangacolor")]
+fn detect_ogsov_page(rgba: &[u8], w: u32, h: u32) -> ColorDetectionOutcome {
+    // OGSOV feature extraction removes its top 17 pixels. Tiny icons and
+    // malformed zero-sized images cannot be classified by that model.
+    if (w as usize).saturating_mul(h as usize) <= 17 {
+        return ColorDetectionOutcome::MlUnavailable;
+    }
+    match mangacolor::detect_ogsov(rgba, w as usize, h as usize, 4) {
+        Ok(result) => ColorDetectionOutcome::Ogsov {
+            is_color: result.is_color,
+            confidence: result.confidence as u8,
+        },
+        // Missing weights, or a frame the model refuses: stay conservative and
+        // keep the pixels in colour.
+        Err(_) => ColorDetectionOutcome::MlUnavailable,
+    }
+}
+
+/// See [`detect_ogsov_page`].
+#[cfg(not(feature = "mangacolor"))]
+fn detect_ogsov_page(_rgba: &[u8], _w: u32, _h: u32) -> ColorDetectionOutcome {
+    ColorDetectionOutcome::MlUnavailable
+}
+
+/// Run OGSOX on a decoded page, or report that no model can answer.
+#[cfg(feature = "mangacolor")]
+fn detect_ogsox_page(rgba: &[u8], w: u32, h: u32) -> ColorDetectionOutcome {
+    // OGSOX tiles the frame and has no minimum size.
+    match mangacolor::detect_ogsox(rgba, w as usize, h as usize, 4) {
+        Ok(result) => ColorDetectionOutcome::Ogsox {
+            is_color: result.is_color,
+            confidence: result.confidence as u8,
+        },
+        Err(_) => ColorDetectionOutcome::MlUnavailable,
+    }
+}
+
+/// See [`detect_ogsox_page`].
+#[cfg(not(feature = "mangacolor"))]
+fn detect_ogsox_page(_rgba: &[u8], _w: u32, _h: u32) -> ColorDetectionOutcome {
+    ColorDetectionOutcome::MlUnavailable
+}
+
+/// Classify an opaque RGBA page. `true` means it is safe to collapse to one
+/// luminance channel. OGSOV accepts RGB, so alpha is stripped only for ML mode.
+fn detect_color(
+    rgba: &[u8],
+    w: u32,
+    h: u32,
+    gray_by_channels: bool,
+    opaque: bool,
+    mode: ColorDetection,
+) -> ColorDetectionOutcome {
+    if gray_by_channels {
+        return ColorDetectionOutcome::SourceGray;
+    }
+    if !opaque {
+        return ColorDetectionOutcome::Transparent;
+    }
+    match mode {
+        ColorDetection::Off => ColorDetectionOutcome::Off,
+        ColorDetection::Traditional => ColorDetectionOutcome::Traditional {
+            is_color: !rgba_is_grayscale(rgba, GRAYSCALE_THRESHOLD),
+        },
+        ColorDetection::Ml => detect_ogsov_page(rgba, w, h),
+        ColorDetection::Ogsox => detect_ogsox_page(rgba, w, h),
     }
 }
 
@@ -145,7 +356,7 @@ fn downscale_gray(
     resizer: &mut Resizer,
 ) -> Result<DecodedImage, String> {
     let pixels = resize::gray_linear(gray, (w, h), (tw, target_h), resizer)?;
-    Ok(DecodedImage { w: tw, h: target_h, src_w: w, src_h: h, gray: true, path: ResizePath::GrayLinear, pixels })
+    Ok(DecodedImage { w: tw, h: target_h, src_w: w, src_h: h, gray: true, path: ResizePath::GrayLinear, color_detection: ColorDetectionOutcome::NotRun, pixels })
 }
 
 /// Color strategy (MangaJaNai `standard_resize`): Lanczos3 in gamma space, no
@@ -159,7 +370,7 @@ fn downscale_color(
     resizer: &mut Resizer,
 ) -> Result<DecodedImage, String> {
     let pixels = resize::lanczos(rgba, 4, (w, h), (tw, target_h), resizer)?;
-    Ok(DecodedImage { w: tw, h: target_h, src_w: w, src_h: h, gray: false, path: ResizePath::Color, pixels })
+    Ok(DecodedImage { w: tw, h: target_h, src_w: w, src_h: h, gray: false, path: ResizePath::Color, color_detection: ColorDetectionOutcome::NotRun, pixels })
 }
 
 /// [`downscale_color`] for a page with transparency: `rgba` is **straight**
@@ -197,7 +408,7 @@ fn downscale_gray_fast(
     resizer: &mut Resizer,
 ) -> Result<DecodedImage, String> {
     let pixels = resize::bilinear(gray, 1, (w, h), (tw, target_h), resizer)?;
-    Ok(DecodedImage { w: tw, h: target_h, src_w: w, src_h: h, gray: true, path: ResizePath::GrayLinear, pixels })
+    Ok(DecodedImage { w: tw, h: target_h, src_w: w, src_h: h, gray: true, path: ResizePath::GrayLinear, color_detection: ColorDetectionOutcome::NotRun, pixels })
 }
 
 /// LQ color: a fast 8-bit Bilinear downscale (vs the HQ Lanczos3).
@@ -210,7 +421,7 @@ fn downscale_color_fast(
     resizer: &mut Resizer,
 ) -> Result<DecodedImage, String> {
     let pixels = resize::bilinear(rgba, 4, (w, h), (tw, target_h), resizer)?;
-    Ok(DecodedImage { w: tw, h: target_h, src_w: w, src_h: h, gray: false, path: ResizePath::Color, pixels })
+    Ok(DecodedImage { w: tw, h: target_h, src_w: w, src_h: h, gray: false, path: ResizePath::Color, color_detection: ColorDetectionOutcome::NotRun, pixels })
 }
 
 /// A still page decoded at full resolution and color-managed to sRGB, before any
@@ -223,16 +434,19 @@ struct Prepared {
     gray_by_channels: bool,
     full: Vec<u8>,
     opaque: bool,
+    /// Whether a colour-stored page may be treated as gray, and why (info overlay).
+    color_detection: ColorDetectionOutcome,
 }
 
-fn prepare(bytes: &[u8]) -> Result<Prepared, String> {
+fn prepare(bytes: &[u8], mode: ColorDetection) -> Result<Prepared, String> {
     let (w, h, gray_by_channels, mut full, profile) = decode_raw(bytes)?;
     // Color-manage to sRGB before any resampling (see `color_manage`).
     color_manage(gray_by_channels, &mut full, profile.as_deref());
     // A color page may carry transparency; opaque pages (the manga norm) keep the
     // unchanged fast path. Computed once and reused for the routing decisions.
     let opaque = gray_by_channels || is_opaque(&full);
-    Ok(Prepared { w, h, gray_by_channels, full, opaque })
+    let color_detection = detect_color(&full, w, h, gray_by_channels, opaque, mode);
+    Ok(Prepared { w, h, gray_by_channels, full, opaque, color_detection })
 }
 
 /// Decode page bytes (any supported format) and downscale to `target_h` on CPU,
@@ -242,12 +456,22 @@ pub fn decode_and_downscale(
     target_h: u32,
     resizer: &mut Resizer,
 ) -> Result<DecodedImage, String> {
-    finish(prepare(bytes)?, target_h, resizer)
+    decode_and_downscale_with_options(bytes, target_h, DecodeOptions::default(), resizer)
+}
+
+/// Option-aware sibling of [`decode_and_downscale`].
+pub fn decode_and_downscale_with_options(
+    bytes: &[u8],
+    target_h: u32,
+    options: DecodeOptions,
+    resizer: &mut Resizer,
+) -> Result<DecodedImage, String> {
+    finish(prepare(bytes, options.color_detection)?, target_h, resizer)
 }
 
 /// The back half of [`decode_and_downscale`]: size a prepared page to `target_h`.
 fn finish(p: Prepared, target_h: u32, resizer: &mut Resizer) -> Result<DecodedImage, String> {
-    let Prepared { w, h, gray_by_channels, mut full, opaque } = p;
+    let Prepared { w, h, gray_by_channels, mut full, opaque, color_detection } = p;
     // Decoded size = scale to the display height (never upscaling past the source).
     // A page bigger than one GPU texture is rejected (full res is preserved up to
     // the limit; we don't silently downscale a 16k-px image to a blurry one).
@@ -260,13 +484,13 @@ fn finish(p: Prepared, target_h: u32, resizer: &mut Resizer) -> Result<DecodedIm
         if !opaque {
             premultiply_alpha(&mut full);
         }
-        return Ok(DecodedImage { w, h, src_w: w, src_h: h, gray: gray_by_channels, path: ResizePath::None, pixels: full });
+        return Ok(DecodedImage { w, h, src_w: w, src_h: h, gray: gray_by_channels, path: ResizePath::None, color_detection, pixels: full });
     }
 
-    if gray_by_channels {
+    let mut img = if gray_by_channels {
         // Already single-channel (1ch / GA PNG, L8 JPEG) — no scan needed.
         downscale_gray(&full, w, h, tw, th, resizer)
-    } else if opaque && rgba_is_grayscale(&full, GRAYSCALE_THRESHOLD) {
+    } else if color_detection.is_color() == Some(false) {
         // Color-stored but visually gray (and opaque) → collapse to luma, gray
         // strategy. Transparent images skip this so their alpha is preserved.
         let mut img = downscale_gray(&rgba_to_luma(&full), w, h, tw, th, resizer)?;
@@ -276,6 +500,19 @@ fn finish(p: Prepared, target_h: u32, resizer: &mut Resizer) -> Result<DecodedIm
         downscale_color(&full, w, h, tw, th, resizer)
     } else {
         downscale_transparent(&full, w, h, tw, th, resizer)
+    }?;
+    img.color_detection = color_detection;
+    Ok(img)
+}
+
+/// Whether the SR lane feeds a page to the model as one luma channel: stored gray, or
+/// judged gray by the colour-detection policy. A transparent page has no ML verdict
+/// (the models take opaque RGB), so it falls back to MangaJaNai's threshold unless
+/// detection is off.
+fn sr_is_gray(p: &Prepared, mode: ColorDetection) -> bool {
+    match p.color_detection.is_color() {
+        Some(is_color) => !is_color,
+        None => !p.opaque && mode != ColorDetection::Off && rgba_is_grayscale(&p.full, GRAYSCALE_THRESHOLD),
     }
 }
 
@@ -325,16 +562,17 @@ pub fn decode_sr(
     target_h: u32,
     up: &dyn Upscaler,
     cancel: &dyn Fn() -> bool,
+    options: DecodeOptions,
     resizer: &mut Resizer,
 ) -> Result<SrDecode, String> {
     if is_multi_image(bytes) {
         return Ok(SrDecode::Skipped(SrSkip::Unsupported));
     }
-    let p = prepare(bytes)?;
+    let p = prepare(bytes, options.color_detection)?;
     if target_h <= p.h {
         return Ok(SrDecode::Skipped(SrSkip::NotNeeded));
     }
-    let gray = p.gray_by_channels || rgba_is_grayscale(&p.full, GRAYSCALE_THRESHOLD);
+    let gray = sr_is_gray(&p, options.color_detection);
     let target_scale = target_h as f32 / p.h as f32;
     let alpha = !p.opaque;
     // Auto levels (gray pages, when the rule says so) go on the luma before the
@@ -497,20 +735,20 @@ pub fn sr_from_master(m: &SrMaster, target_h: u32, resizer: &mut Resizer) -> Res
         };
         if tw == sw && th == sh {
             premultiply_alpha(&mut rgba);
-            DecodedImage { w: sw, h: sh, src_w: sw, src_h: sh, gray: false, path: ResizePath::None, pixels: rgba }
+            DecodedImage { w: sw, h: sh, src_w: sw, src_h: sh, gray: false, path: ResizePath::None, color_detection: ColorDetectionOutcome::NotRun, pixels: rgba }
         } else {
             downscale_transparent(&rgba, sw, sh, tw, th, resizer)?
         }
     } else if m.gray {
         if tw == sw && th == sh {
-            DecodedImage { w: sw, h: sh, src_w: sw, src_h: sh, gray: true, path: ResizePath::None, pixels: m.pixels.clone() }
+            DecodedImage { w: sw, h: sh, src_w: sw, src_h: sh, gray: true, path: ResizePath::None, color_detection: ColorDetectionOutcome::NotRun, pixels: m.pixels.clone() }
         } else {
             downscale_gray(&m.pixels, sw, sh, tw, th, resizer)?
         }
     } else {
         let rgba = rgb_to_rgba(&m.pixels, sw, sh);
         if tw == sw && th == sh {
-            DecodedImage { w: sw, h: sh, src_w: sw, src_h: sh, gray: false, path: ResizePath::None, pixels: rgba }
+            DecodedImage { w: sw, h: sh, src_w: sw, src_h: sh, gray: false, path: ResizePath::None, color_detection: ColorDetectionOutcome::NotRun, pixels: rgba }
         } else {
             downscale_color(&rgba, sw, sh, tw, th, resizer)?
         }
@@ -549,7 +787,7 @@ fn decode_and_downscale_lq(
     let (tw, th) = target_dims(w, h, target_h);
     check_fits(tw, th)?;
     let mut img = if tw == w && th == h {
-        DecodedImage { w, h, src_w: w, src_h: h, gray: gray_by_channels, path: ResizePath::None, pixels: full }
+        DecodedImage { w, h, src_w: w, src_h: h, gray: gray_by_channels, path: ResizePath::None, color_detection: ColorDetectionOutcome::NotRun, pixels: full }
     } else if gray_by_channels {
         downscale_gray_fast(&full, w, h, tw, th, resizer)?
     } else {
@@ -590,7 +828,7 @@ fn downscale_rgba_frame(
         if !opaque {
             premultiply_alpha(&mut rgba);
         }
-        return Ok(DecodedImage { w, h, src_w: w, src_h: h, gray: false, path: ResizePath::None, pixels: rgba });
+        return Ok(DecodedImage { w, h, src_w: w, src_h: h, gray: false, path: ResizePath::None, color_detection: ColorDetectionOutcome::NotRun, pixels: rgba });
     }
     if opaque {
         downscale_color(&rgba, w, h, tw, th, resizer)
@@ -600,8 +838,7 @@ fn downscale_rgba_frame(
 }
 
 /// Turn an animation's decoded frames into a `DecodedPage`: downscale each frame
-/// (color path) and keep its delay. The decoder (`GifDecoder` / `WebPDecoder`)
-/// hands back each frame **pre-composited to the full canvas** (disposal already
+/// (color path) and keep its delay. `GifDecoder` hands back each frame **pre-composited to the full canvas** (disposal already
 /// applied), so each is a complete same-size RGBA image. A single frame collapses
 /// to `Still` so a non-animated file pays no animation overhead.
 fn frames_to_page(
@@ -631,6 +868,21 @@ fn frames_to_page(
     }
 }
 
+/// An animated WebP as a `DecodedPage`: every wpd-composited frame through the colour
+/// path, with wpd's millisecond delays clamped like GIF's (sub-20 ms → 100 ms).
+fn webp_animation_to_page(bytes: &[u8], target_h: u32, resizer: &mut Resizer) -> Result<DecodedPage, String> {
+    let mut out = Vec::new();
+    for (w, h, pixels, ms) in webp_frames(bytes)? {
+        let delay = if ms < 20 { 100 } else { ms };
+        out.push((downscale_rgba_frame(pixels, w, h, target_h, resizer)?, delay));
+    }
+    if out.len() == 1 {
+        Ok(DecodedPage::Still(out.pop().unwrap().0))
+    } else {
+        Ok(DecodedPage::Animated(out))
+    }
+}
+
 /// Decode every image inside an `.ico` (its multiple resolutions / "layers"),
 /// largest first. Each entry decodes to RGBA8 at its own native size; they are
 /// kept native (icons are tiny) and shown scaled to the page box.
@@ -646,7 +898,7 @@ fn decode_ico(bytes: &[u8]) -> Result<Vec<DecodedImage>, String> {
         if !is_opaque(&pixels) {
             premultiply_alpha(&mut pixels);
         }
-        out.push(DecodedImage { w, h, src_w: w, src_h: h, gray: false, path: ResizePath::None, pixels });
+        out.push(DecodedImage { w, h, src_w: w, src_h: h, gray: false, path: ResizePath::None, color_detection: ColorDetectionOutcome::NotRun, pixels });
     }
     if out.is_empty() {
         return Err("ico: no entries".into());
@@ -675,6 +927,17 @@ pub fn decode_page(
     lq: bool,
     resizer: &mut Resizer,
 ) -> Result<DecodedPage, String> {
+    decode_page_with_options(bytes, target_h, lq, DecodeOptions::default(), resizer)
+}
+
+/// Option-aware sibling of [`decode_page`].
+pub fn decode_page_with_options(
+    bytes: &[u8],
+    target_h: u32,
+    lq: bool,
+    options: DecodeOptions,
+    resizer: &mut Resizer,
+) -> Result<DecodedPage, String> {
     // ICO: expose every contained image as a steppable layer (1 entry → still).
     if bytes.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
         let mut layers = decode_ico(bytes)?;
@@ -693,25 +956,19 @@ pub fn decode_page(
             .map_err(|e| format!("gif frames: {e}"))?;
         return frames_to_page(frames, target_h, resizer);
     }
-    // WebP: frame-decode only when it's actually animated; a static WebP takes the
-    // normal still path (with ICC color management) like any other image.
-    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP"
-        && let Ok(dec) = WebPDecoder::new(std::io::Cursor::new(bytes))
-            && dec.has_animation()
-        {
-            let frames = dec
-                .into_frames()
-                .collect_frames()
-                .map_err(|e| format!("webp frames: {e}"))?;
-            return frames_to_page(frames, target_h, resizer);
-        }
+    // WebP: frame-decode only when it's actually animated (wpd composites each frame
+    // onto the full canvas, like a GIF); a static WebP takes the normal still path
+    // (ICC management + colour detection) like any other image.
+    if animation(bytes) == Some(Animation::Webp) {
+        return webp_animation_to_page(bytes, target_h, resizer);
+    }
     // Stills: the seek hot path. LQ uses the fast gamma-space resize; HQ is the
     // unchanged linear-light pipeline. (Animations/ICO above always decode HQ —
     // rare, and not the seek bottleneck.)
     let img = if lq {
         decode_and_downscale_lq(bytes, target_h, resizer)?
     } else {
-        decode_and_downscale(bytes, target_h, resizer)?
+        decode_and_downscale_with_options(bytes, target_h, options, resizer)?
     };
     Ok(DecodedPage::Still(img))
 }
@@ -741,11 +998,19 @@ mod tests {
     }
 
     /// Encode a solid-color 4-component JPEG. `ink` is **ink-coverage** CMYK
-    /// (0 = no ink), the convention `jpeg-encoder` takes and `jpeg-decoder` hands
-    /// back — the encoder applies the Adobe inversion itself. `color_type` selects
-    /// which Adobe APP14 transform is written: `Cmyk` → 0, `CmykAsYcck` → 2.
+    /// (0 = no ink); the encoder applies the Adobe inversion itself for plain CMYK
+    /// (`Cmyk` → APP14 transform 0). `CmykAsYcck` writes a faithful Adobe YCCK (transform
+    /// 2): the YCbCr triple is the *display* colour (`255 - ink`, which is what Photoshop
+    /// and libjpeg store) and K is inverted. (`jpeg-encoder`'s own `CmykAsYcck` YCC-encodes
+    /// the raw ink instead, so it is not usable for that.)
     fn encode_cmyk_jpeg(ink: [u8; 4], color_type: jpeg_encoder::ColorType) -> Vec<u8> {
         let (w, h) = (32u16, 32u16);
+        let (ink, color_type) = if matches!(color_type, jpeg_encoder::ColorType::CmykAsYcck) {
+            let (y, cb, cr) = jpeg_encoder::rgb_to_ycbcr(255 - ink[0], 255 - ink[1], 255 - ink[2]);
+            ([y, cb, cr, 255 - ink[3]], jpeg_encoder::ColorType::Ycck)
+        } else {
+            (ink, color_type)
+        };
         let data: Vec<u8> = ink.iter().copied().cycle().take(w as usize * h as usize * 4).collect();
         let mut buf = Vec::new();
         jpeg_encoder::Encoder::new(&mut buf, 98)
@@ -1168,7 +1433,7 @@ mod tests {
     }
 
     fn sr(bytes: &[u8], target_h: u32, up: &FakeUpscaler) -> SrDecode {
-        decode_sr(bytes, target_h, up, &|| false, &mut Resizer::new()).unwrap()
+        decode_sr(bytes, target_h, up, &|| false, DecodeOptions::default(), &mut Resizer::new()).unwrap()
     }
 
     /// The single-resize invariant on the SR path: the model's output is brought to
@@ -1247,7 +1512,7 @@ mod tests {
         up.outcome = || Some(SrOutcome::Skip);
         assert!(matches!(sr(&bytes, 200, &up), SrDecode::Skipped(SrSkip::NoModel)));
         up.outcome = || Some(SrOutcome::Failed("boom".into()));
-        assert!(decode_sr(&bytes, 200, &up, &|| false, &mut Resizer::new()).is_err());
+        assert!(decode_sr(&bytes, 200, &up, &|| false, DecodeOptions::default(), &mut Resizer::new()).is_err());
     }
 
     #[test]
@@ -1356,11 +1621,11 @@ mod tests {
         let bytes = png_bytes(50, 70, png::ColorType::Rgba, &rgba);
         let up = FakeUpscaler::new(4);
         let mut r = Resizer::new();
-        let SrDecode::Page(_, master) = decode_sr(&bytes, 100, &up, &|| false, &mut r).unwrap() else {
+        let SrDecode::Page(_, master) = decode_sr(&bytes, 100, &up, &|| false, DecodeOptions::default(), &mut r).unwrap() else {
             panic!()
         };
         for target in [123, 200, 280, 400] {
-            let SrDecode::Page(full, _) = decode_sr(&bytes, target, &up, &|| false, &mut r).unwrap() else {
+            let SrDecode::Page(full, _) = decode_sr(&bytes, target, &up, &|| false, DecodeOptions::default(), &mut r).unwrap() else {
                 panic!()
             };
             let resized = sr_from_master(&master, target, &mut r).unwrap();
@@ -1378,12 +1643,12 @@ mod tests {
         let bytes = png_bytes(90, 130, png::ColorType::Grayscale, &gray);
         let up = FakeUpscaler::new(4);
         let mut r = Resizer::new();
-        let SrDecode::Page(_, master) = decode_sr(&bytes, 260, &up, &|| false, &mut r).unwrap() else {
+        let SrDecode::Page(_, master) = decode_sr(&bytes, 260, &up, &|| false, DecodeOptions::default(), &mut r).unwrap() else {
             panic!()
         };
         assert_eq!((master.scale, master.src_w, master.src_h, master.pixels.len()), (4, 90, 130, 360 * 520));
         for target in [273, 400, 520, 700] {
-            let SrDecode::Page(full, _) = decode_sr(&bytes, target, &up, &|| false, &mut r).unwrap() else {
+            let SrDecode::Page(full, _) = decode_sr(&bytes, target, &up, &|| false, DecodeOptions::default(), &mut r).unwrap() else {
                 panic!()
             };
             let resized = sr_from_master(&master, target, &mut r).unwrap();
@@ -1434,5 +1699,141 @@ mod tests {
         let (pw, ph, detail) = crate::meta::probe(&bytes);
         assert_eq!((pw, ph), (20, 40));
         assert!(detail.ends_with("EXIF orientation 6"), "{detail}");
+    }
+}
+
+/// Colour-detection routing (`DecodeOptions`): which resize path a colour-stored page
+/// takes, and what the info overlay reports. ML cases only run when the `mangacolor`
+/// feature embeds weights.
+#[cfg(test)]
+mod detection_tests {
+    use super::*;
+
+    macro_rules! fixture {
+        ($name:literal) => {
+            include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../yosh-image/testdata/", $name))
+        };
+    }
+
+    fn rgb_png(rgb: [u8; 3]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut enc = png::Encoder::new(&mut bytes, 32, 32);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header().unwrap().write_image_data(&rgb.repeat(32 * 32)).unwrap();
+        bytes
+    }
+
+    fn run(bytes: &[u8], target_h: u32, mode: ColorDetection) -> DecodedImage {
+        decode_and_downscale_with_options(bytes, target_h, DecodeOptions { color_detection: mode }, &mut Resizer::new())
+            .unwrap()
+    }
+
+    #[test]
+    fn off_keeps_color_storage_in_color() {
+        let img = run(&rgb_png([120, 121, 120]), 16, ColorDetection::Off);
+        assert!(!img.gray);
+        assert_eq!(img.path, ResizePath::Color);
+        assert_eq!(img.color_detection, ColorDetectionOutcome::Off);
+    }
+
+    #[test]
+    fn traditional_collapses_visually_gray_color() {
+        let img = run(&rgb_png([120, 121, 120]), 16, ColorDetection::Traditional);
+        assert!(img.gray);
+        assert_eq!(img.path, ResizePath::GrayFromColor);
+        assert_eq!(img.color_detection, ColorDetectionOutcome::Traditional { is_color: false });
+    }
+
+    #[test]
+    fn default_options_are_traditional() {
+        assert_eq!(DecodeOptions::default().color_detection, ColorDetection::Traditional);
+    }
+
+    #[test]
+    fn ml_is_conservative_without_weights() {
+        if ml_color_detection_available() {
+            return;
+        }
+        let img = run(&rgb_png([120, 120, 120]), 16, ColorDetection::Ml);
+        assert!(!img.gray);
+        assert_eq!(img.path, ResizePath::Color);
+        assert_eq!(img.color_detection, ColorDetectionOutcome::MlUnavailable);
+    }
+
+    #[test]
+    fn ogsov_routes_exact_gray_and_reports_at_native_size() {
+        if !ml_color_detection_available() {
+            return;
+        }
+        let want = ColorDetectionOutcome::Ogsov { is_color: false, confidence: 100 };
+        let img = run(&rgb_png([120, 120, 120]), 16, ColorDetection::Ml);
+        assert!(img.gray);
+        assert_eq!(img.path, ResizePath::GrayFromColor);
+        assert_eq!(img.color_detection, want);
+        assert_eq!(img.color_detection.label(), "OGSOV · is_color: false · confidence: 100%");
+        // At native size nothing is resampled, but the verdict is still reported.
+        let img = run(&rgb_png([120, 120, 120]), 32, ColorDetection::Ml);
+        assert!(!img.gray && img.path == ResizePath::None);
+        assert_eq!(img.color_detection, want);
+    }
+
+    #[test]
+    fn ogsox_classifies_gray_and_colour_pages() {
+        if !ogsox_color_detection_available() {
+            return;
+        }
+        let gray = run(&rgb_png([120, 120, 120]), 16, ColorDetection::Ogsox);
+        assert!(gray.gray && gray.path == ResizePath::GrayFromColor);
+        assert_eq!(gray.color_detection, ColorDetectionOutcome::Ogsox { is_color: false, confidence: 100 });
+        let red = run(&rgb_png([255, 0, 0]), 16, ColorDetection::Ogsox);
+        assert!(!red.gray && red.path == ResizePath::Color);
+        let ColorDetectionOutcome::Ogsox { is_color, confidence } = red.color_detection else {
+            panic!("expected an OGSOX verdict, got {:?}", red.color_detection);
+        };
+        assert!(is_color && confidence >= 99, "solid red is a colour page ({confidence})");
+    }
+
+    #[test]
+    fn neutral_cmyk_routes_gray_from_color() {
+        let img = run(fixture!("cmyk_neutral.jpg"), 32, ColorDetection::Traditional);
+        assert!(img.gray, "converted neutral CMYK collapses to luma");
+        assert_eq!(img.path, ResizePath::GrayFromColor);
+        assert_eq!(img.color_detection, ColorDetectionOutcome::Traditional { is_color: false });
+    }
+
+    #[test]
+    fn ml_sees_converted_cmyk_rgba() {
+        if !ml_color_detection_available() {
+            return;
+        }
+        // Neutral ramp: the verdict comes from the model, routing follows it.
+        let img = run(fixture!("cmyk_neutral.jpg"), 32, ColorDetection::Ml);
+        let ColorDetectionOutcome::Ogsov { is_color, confidence } = img.color_detection else {
+            panic!("expected an OGSOV verdict, got {}", img.color_detection.label())
+        };
+        assert!(confidence >= 50, "decisive OGSOV verdict");
+        assert_eq!(img.path, if is_color { ResizePath::Color } else { ResizePath::GrayFromColor });
+        // A strongly coloured patch grid stays on the colour path.
+        let img = run(fixture!("cmyk_icc.jpg"), 32, ColorDetection::Ml);
+        let ColorDetectionOutcome::Ogsov { is_color, confidence } = img.color_detection else {
+            panic!("expected an OGSOV verdict, got {}", img.color_detection.label())
+        };
+        assert!(is_color && confidence >= 50 && !img.gray && img.path == ResizePath::Color);
+    }
+
+    #[test]
+    fn off_keeps_converted_cmyk_in_color() {
+        let img = run(fixture!("cmyk_icc.jpg"), 32, ColorDetection::Off);
+        assert_eq!(img.color_detection, ColorDetectionOutcome::Off);
+        assert!(!img.gray && img.path == ResizePath::Color);
+    }
+
+    #[test]
+    fn transparent_pages_skip_detection() {
+        let img = run(fixture!("cmyka.jxl"), 32, ColorDetection::Traditional);
+        assert_eq!(img.color_detection, ColorDetectionOutcome::Transparent);
+        assert!(!img.gray);
+        assert_eq!(img.pixels.len(), (img.w * img.h * 4) as usize, "alpha retained");
     }
 }

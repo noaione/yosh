@@ -177,13 +177,54 @@ pub fn lang_pref_label(pref: Option<Lang>) -> String {
 /// The active UI language.
 pub fn lang() -> Lang {
     let v = CURRENT.load(Ordering::Relaxed);
-    Lang::ALL.into_iter().find(|l| *l as u8 == v).unwrap_or(Lang::En)
+    Lang::ALL
+        .into_iter()
+        .find(|l| *l as u8 == v)
+        .unwrap_or(Lang::En)
 }
 
 /// One section of the F1 key help: a heading and its `(keys, what it does)` rows.
 pub struct HelpSection {
     pub title: &'static str,
     pub rows: &'static [(&'static str, &'static str)],
+}
+
+/// Labels and messages for configurable keyboard shortcuts.
+pub struct HotkeyStrings {
+    pub title: &'static str,
+    pub button_hint: &'static str,
+    pub configure_button: &'static str,
+    pub configure_hint: &'static str,
+    pub filter_hint: &'static str,
+    pub reset_all_button: &'static str,
+    pub reset_all_hint: &'static str,
+    pub os_shortcuts_hint: &'static str,
+    pub press_key: &'static str,
+    pub cancel: &'static str,
+    pub add: &'static str,
+    pub add_hint: &'static str,
+    pub replace: &'static str,
+    pub replace_hint: &'static str,
+    pub clear: &'static str,
+    pub clear_hint: &'static str,
+    pub reset: &'static str,
+    pub reset_hint: &'static str,
+    pub unsupported_key: &'static str,
+    pub command_modifiers: &'static str,
+    pub modifier_only: &'static str,
+    pub mouse_touch: &'static str,
+    pub click_edges: &'static str,
+    pub double_click: &'static str,
+    pub drag_zoom: &'static str,
+    pub drop_files: &'static str,
+    pub help_footer: &'static str,
+    pub categories: [&'static str; 5],
+    pub actions: [&'static str; 32],
+    pub status_set: fn(&str, &str) -> String,
+    pub status_conflict: fn(&str) -> String,
+    pub status_cleared: fn(&str) -> String,
+    pub status_reset: fn(&str) -> String,
+    pub status_reset_all: &'static str,
 }
 
 /// Every user-visible UI string. Grouped by where it shows up; the shell-specific
@@ -215,6 +256,7 @@ pub struct Strings {
     pub page_turn_animation: &'static str,
     pub strength: &'static str,
     pub resume_on_startup: &'static str,
+    pub resume_start_at_first_page: &'static str,
     pub theme: &'static str,
     pub theme_system: &'static str,
     pub theme_light: &'static str,
@@ -450,10 +492,23 @@ pub struct Strings {
     pub info_resolution: &'static str,
     pub info_format: &'static str,
     pub info_color: &'static str,
+    pub info_detection: &'static str,
+    pub info_detection_not_run: &'static str,
+    pub info_detection_source_gray: &'static str,
+    pub info_detection_traditional: fn(&str) -> String,
+    pub info_detection_ogsov: fn(&str, u8) -> String,
+    pub info_detection_ogsox: fn(&str, u8) -> String,
+    pub info_detection_unavailable: &'static str,
+    pub info_detection_transparent: &'static str,
+    pub color_state_color: &'static str,
+    pub color_state_grayscale: &'static str,
     pub info_zoom: &'static str,
     pub info_resize: &'static str,
     pub info_ai_model: &'static str,
     pub info_lq_tier: &'static str,
+    pub info_lq_preview: &'static str,
+    pub info_hq: &'static str,
+    pub info_fling: fn(f32, f32) -> String,
 
     // --- desktop: top bar ---
     pub open_folder: &'static str,
@@ -487,6 +542,7 @@ pub struct Strings {
     // --- desktop: F1 help ---
     pub help_title: &'static str,
     pub help_sections: &'static [HelpSection],
+    pub hotkeys: HotkeyStrings,
 
     // --- desktop: Settings window ---
     pub scroll_speed: &'static str,
@@ -495,6 +551,11 @@ pub struct Strings {
     pub stretch_hint_key: &'static str,
     pub spine_shadow_two_page: &'static str,
     pub spine_hint: &'static str,
+    pub color_page_detection: &'static str,
+    pub color_detection_traditional: &'static str,
+    pub color_detection_ml: &'static str,
+    pub color_detection_ogsox: &'static str,
+    pub color_detection_weights_missing: &'static str,
     /// What `Auto` resolves to right now: tier name, and whether on battery.
     pub perf_auto_now: fn(&str, bool) -> String,
 
@@ -564,6 +625,7 @@ pub struct Strings {
     pub layout_auto_hint: &'static str,
     pub stretch_hint: &'static str,
     pub spine_shadow: &'static str,
+    pub spine_shadow_width: &'static str,
     pub vol_keys: &'static str,
     pub vol_down_next: &'static str,
     pub vol_up_next: &'static str,
@@ -728,10 +790,16 @@ mod tests {
             assert!((t.toast_partial_archive)(42).contains("42"), "{l:?}");
             assert!((t.couldnt_open)("x.png").contains("x.png"), "{l:?}");
             assert!((t.update_to)("9.9.9").contains("9.9.9"), "{l:?}");
-            assert!((t.perf_auto_now)(t.perf_high, true).contains(t.perf_high), "{l:?}");
+            assert!(
+                (t.perf_auto_now)(t.perf_high, true).contains(t.perf_high),
+                "{l:?}"
+            );
             // The zoom toast keeps its line break: the toast layout counts it.
             let z = (t.zoom_toast)(125.0, Some(t.fit_width));
-            assert!(z.contains("125.00") && z.contains('\n') && z.contains(t.fit_width), "{l:?}");
+            assert!(
+                z.contains("125.00") && z.contains('\n') && z.contains(t.fit_width),
+                "{l:?}"
+            );
             assert!(!(t.zoom_toast)(125.0, None).contains('\n'), "{l:?}");
             // Storage: every folder and size shows up (the reset one names it twice).
             assert!((t.storage_moved)("C:/ROOT").contains("C:/ROOT"), "{l:?}");

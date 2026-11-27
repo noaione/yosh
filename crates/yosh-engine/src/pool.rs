@@ -13,7 +13,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use fast_image_resize::Resizer;
 
-use crate::decode::{decode_page, decode_sr, sr_from_master, DecodedPage, SrDecode, SrMaster};
+use crate::decode::{
+    decode_page_with_options, decode_sr, sr_from_master, DecodeOptions, DecodedPage, SrDecode, SrMaster,
+};
 use crate::source::PageSource;
 use crate::page::{PagePipeline, PageTexture};
 use crate::sr::{SrSkip, Upscaler};
@@ -104,6 +106,9 @@ struct JobState {
     /// queues are deliberately *kept* — an unpark resumes the same work list.
     paused: bool,
     running: bool,
+    /// Colour-detection policy for every decode ([`DecodePool::set_decode_options`]).
+    /// Read when a job is claimed; a result decoded under older options is dropped.
+    options: DecodeOptions,
     /// The SR add-on's upscaler, when one is installed ([`DecodePool::set_upscaler`]).
     /// `None` keeps the SR lane idle (it is only spawned once one is set).
     upscaler: Option<Arc<dyn Upscaler>>,
@@ -398,6 +403,7 @@ impl DecodePool {
                 waker: None,
                 paused: false,
                 running: true,
+                options: DecodeOptions::default(),
                 upscaler: None,
                 sr_jobs: VecDeque::new(),
                 sr_wanted: HashSet::new(),
@@ -464,7 +470,14 @@ impl DecodePool {
                     // source under the same lock so a live `set_source` swap is
                     // picked up on the next claimed job. `claim` returning `None`
                     // *is* the wait condition — see its doc comment.
-                    let (index, th, lq, thumb, source): (usize, u32, bool, bool, Arc<dyn PageSource>) = {
+                    let (index, th, lq, thumb, source, options): (
+                        usize,
+                        u32,
+                        bool,
+                        bool,
+                        Arc<dyn PageSource>,
+                        DecodeOptions,
+                    ) = {
                         let (m, cv) = &*shared;
                         let mut st = lock_jobs(m);
                         loop {
@@ -473,7 +486,7 @@ impl DecodePool {
                             }
                             if let Some((i, h, lq, thumb)) = st.claim(allow_thumbs) {
                                 let source = st.source.clone();
-                                break (i, h, lq, thumb, source);
+                                break (i, h, lq, thumb, source, st.options);
                             }
                             st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
                         }
@@ -513,11 +526,18 @@ impl DecodePool {
                             return None;
                         }
 
-                        let decoded = decode_page(&bytes, th, lq, &mut resizer);
+                        let decoded = decode_page_with_options(&bytes, th, lq, options, &mut resizer);
 
                         // Bail before upload if the page left the window during the decode —
                         // skips the GPU upload, the texpool/cache churn, and a pointless `Done`.
                         if stale(index, thumb) {
+                            return None;
+                        }
+                        // The colour-detection policy changed mid-decode: this page was
+                        // classified under the old one. `set_decode_options` already
+                        // requeued the window, so just drop it.
+                        if lock_jobs(&shared.0).options != options {
+                            drop_inflight(index, thumb);
                             return None;
                         }
 
@@ -623,6 +643,30 @@ impl DecodePool {
         self.sr_cv.notify_all();
     }
 
+    /// Change the colour-detection policy. Pages already decoded came from the old
+    /// one, so the reader clears its caches; here the queues and in-flight markers
+    /// are reset (running decodes drop their result on landing) so the next
+    /// `set_jobs` requeues the whole window, and the SR lane's kept outputs — whose
+    /// gray/colour model choice depended on the policy — are forgotten.
+    pub fn set_decode_options(&self, options: DecodeOptions) {
+        let (m, cv) = &*self.shared;
+        let mut st = lock_jobs(m);
+        if st.options == options {
+            return;
+        }
+        st.options = options;
+        st.jobs.clear();
+        st.lq_tail.clear();
+        st.inflight.clear();
+        st.thumbs_inflight.clear();
+        st.sr_jobs.clear();
+        st.sr_sent.clear();
+        drop(st);
+        self.masters.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        cv.notify_all();
+        self.sr_cv.notify_all();
+    }
+
     /// Append the pages whose model output the SR lane still keeps
     /// ([`MasterCache`]) — upscaling one of them again only re-sizes it, no
     /// inference. For the seekbar's AI strip; one brief lock, no allocation
@@ -687,7 +731,7 @@ impl DecodePool {
                 lock_jobs(m).sr_stale(index)
             };
             loop {
-                let (index, th, up, source) = {
+                let (index, th, up, source, options) = {
                     let (m, _) = &*shared;
                     let mut st = lock_jobs(m);
                     loop {
@@ -696,7 +740,7 @@ impl DecodePool {
                         }
                         if let Some((i, h, up)) = st.claim_sr() {
                             let source = st.source.clone();
-                            break (i, h, up, source);
+                            break (i, h, up, source, st.options);
                         }
                         st = sr_cv.wait(st).unwrap_or_else(|e| e.into_inner());
                     }
@@ -733,7 +777,7 @@ impl DecodePool {
                             return None;
                         }
                         let cancel = || stale(index);
-                        match decode_sr(&bytes, th, up.as_ref(), &cancel, &mut resizer) {
+                        match decode_sr(&bytes, th, up.as_ref(), &cancel, options, &mut resizer) {
                             Ok(SrDecode::Page(img, master)) => {
                                 let (model, levels) = (master.model.clone(), master.levels);
                                 masters.lock().unwrap_or_else(|e| e.into_inner()).insert(index, master);
@@ -1049,6 +1093,7 @@ mod tests {
             waker: None,
             paused: false,
             running: true,
+            options: DecodeOptions::default(),
             upscaler: None,
             sr_jobs: VecDeque::new(),
             sr_wanted: HashSet::new(),

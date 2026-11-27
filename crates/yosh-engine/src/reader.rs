@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::cache::PageCache;
-use crate::decode::MAX_TEX_DIM;
+use crate::decode::{DecodeOptions, MAX_TEX_DIM};
 use crate::i18n::tr;
 use crate::layout::{Grid, Layout, WideSet};
 use crate::page::{fit_scale, FitMode, PageTexture, MAX_QUADS};
@@ -432,18 +432,22 @@ pub fn quad_from_px(
 /// from the CDisplayEx reference in issue #11: ~132 px of gradient on a
 /// ~1630 px page ≈ 8% of the page width.
 const SPINE_FRAC: f32 = 0.08;
+/// The user-selectable multiplier on that width (`Reader::spine_width`) is clamped to this.
+const SPINE_WIDTH_MIN: f32 = 0.25;
+const SPINE_WIDTH_MAX: f32 = 1.0;
 const SPINE_MIN_PX: f32 = 6.0;
 const SPINE_MAX_PX: f32 = 256.0;
 
 /// Signed spine-shadow widths in UV for the (screen-left, screen-right) pages of
 /// a spread, from their on-screen pixel widths. Left page shades its right
 /// edge (+), right its left edge (−). 0.0 for degenerate widths.
-pub fn spine_uv(dwl: f32, dwr: f32) -> (f32, f32) {
+pub fn spine_uv(dwl: f32, dwr: f32, width_scale: f32) -> (f32, f32) {
+    let width_scale = width_scale.clamp(SPINE_WIDTH_MIN, SPINE_WIDTH_MAX);
     let w = |d: f32| {
         if d <= 1.0 {
             return 0.0;
         }
-        (d * SPINE_FRAC).clamp(SPINE_MIN_PX, SPINE_MAX_PX).min(d) / d
+        (d * SPINE_FRAC * width_scale).clamp(SPINE_MIN_PX, SPINE_MAX_PX).min(d) / d
     };
     (w(dwl), -w(dwr))
 }
@@ -666,6 +670,10 @@ pub struct Reader {
     pub tex_pool: Arc<TexturePool>,
     pub source: Option<Arc<dyn PageSource>>,
     pub pool: Option<DecodePool>,
+    /// Colour-detection policy handed to every decode pool this reader builds. Change it
+    /// through [`Reader::set_decode_options`]; a shell that builds its own pool for a
+    /// new volume applies it with `DecodePool::set_decode_options`.
+    pub decode_options: DecodeOptions,
     pub cache: PageCache,
     /// Whole-volume LQ preview tier: one tiny `LQ_THUMB_H`-tall thumbnail per page,
     /// filled at lowest priority and drawn as a transient fallback when the full-res
@@ -794,6 +802,9 @@ pub struct Reader {
     /// Effective spine-shadow strength, 0..1 (`0.0` = disabled). Set by the shell,
     /// which owns the enabled × strength settings; the engine sees one number.
     pub spine_strength: f32,
+    /// Width multiplier for an un-joined spread's spine shadow: `1.0` is the measured
+    /// 8% width; shells may select 25% through 100%.
+    pub spine_width: f32,
     /// The live flip animation, if one is in flight. Cleared once it expires.
     transition: Option<PageTransition>,
     /// Live interactive page drag (page-flip mode only), if one is in progress.
@@ -944,6 +955,7 @@ impl Reader {
             tex_pool,
             source: None,
             pool: None,
+            decode_options: DecodeOptions::default(),
             workers: budget.workers,
             actual_cap_vh: budget.actual_cap_vh,
             lq_thumb_h: budget.lq_thumb_h,
@@ -992,6 +1004,7 @@ impl Reader {
             fit_no_upscale: false,
             transition_enabled: false,
             spine_strength: 0.0,
+            spine_width: 1.0,
             transition: None,
             drag: None,
             anim_drawn: std::cell::Cell::new(false),
@@ -1561,8 +1574,17 @@ impl Reader {
     /// only ever valid as a transient while a re-decode is in flight). `None` before
     /// the anchor is decoded.
     pub fn gpu_sample_scale(&self) -> Option<f32> {
+        self.page_gpu_sample_scale(self.visible_pages().0)
+    }
+
+    /// [`Reader::gpu_sample_scale`] for one page of the current view (in scroll mode
+    /// only the anchor page has one).
+    pub fn page_gpu_sample_scale(&self, index: usize) -> Option<f32> {
         if self.scroll_mode {
-            let t = self.cache.get(self.index)?;
+            if index != self.index {
+                return None;
+            }
+            let t = self.cache.get(index)?;
             let sw = self.viewport.w.max(1) as f32;
             // Strip drawn at the page's content width (sw*zoom, native-capped when
             // the no-upscale option is on).
@@ -1585,25 +1607,59 @@ impl Reader {
     /// (decoded at the intended target, yet the GPU still has to shrink it).
     pub fn anchor_resize_state(&self) -> Option<(&'static str, f32, bool)> {
         let src = self.source.as_ref()?;
-        let len = src.len();
-        if len == 0 {
+        if src.len() == 0 {
             return None;
         }
-        let anchor = if self.scroll_mode {
-            self.index
-        } else {
-            self.view_pages(self.index).0
-        };
-        let t = self.cache.get(anchor)?;
-        let s = self.gpu_sample_scale()?;
-        let pending = t.target_h != self.page_target_h(anchor);
+        let anchor = if self.scroll_mode { self.index } else { self.view_pages(self.index).0 };
+        self.page_resize_state(anchor)
+    }
+
+    /// [`Reader::anchor_resize_state`] for one page of the current view.
+    pub fn page_resize_state(&self, index: usize) -> Option<(&'static str, f32, bool)> {
+        let t = self.cache.get(index)?;
+        let s = self.page_gpu_sample_scale(index)?;
+        let pending = t.target_h != self.page_target_h(index);
         Some((t.path.label(), s, pending))
+    }
+
+    /// Live color-classifier result for the in-view anchor. Empty until decoded.
+    pub fn color_detection_label(&self) -> String {
+        self.page_color_detection_label(self.visible_pages().0)
+    }
+
+    /// One decoded page's color-classifier result.
+    pub fn page_color_detection_label(&self, index: usize) -> String {
+        self.cache.get(index).map_or_else(String::new, |page| page.color_detection.localized_label())
+    }
+
+    /// Apply a new colour-detection policy to the open volume. Pages already decoded
+    /// were classified under the old one, so they are dropped and the window is
+    /// re-queued.
+    pub fn set_decode_options(&mut self, options: DecodeOptions) {
+        if self.decode_options == options {
+            return;
+        }
+        self.decode_options = options;
+        self.cache.clear();
+        self.lq_cache.clear();
+        self.failed.clear();
+        self.last_drawn = None;
+        if let Some(pool) = &self.pool {
+            pool.set_decode_options(options);
+        }
+        self.invalidate_jobs();
+        self.prefetch();
     }
 
     /// The in-view anchor's full resize pipeline for the info overlay:
     /// `"<CPU resize path>  →  <GPU sampling state>"`. Empty until decoded.
     pub fn resize_path_label(&self) -> String {
-        let Some((cpu, s, pending)) = self.anchor_resize_state() else {
+        self.page_resize_path_label(self.visible_pages().0)
+    }
+
+    /// One current-view page's full resize pipeline label.
+    pub fn page_resize_path_label(&self, index: usize) -> String {
+        let Some((cpu, s, pending)) = self.page_resize_state(index) else {
             return String::new();
         };
         let gpu = if (s - 1.0).abs() <= 0.01 {
@@ -1913,7 +1969,7 @@ impl Reader {
                 // Only an un-joined pair gets the gutter shading; the wide-spread and
                 // single arms below never touch these fields.
                 if self.spine_strength > 0.0 {
-                    let (sl, sr) = spine_uv(dwl_r, dwr.round());
+                    let (sl, sr) = spine_uv(dwl_r, dwr.round(), self.spine_width);
                     v[0].spine = sl;
                     v[1].spine = sr;
                     v[0].spine_strength = self.spine_strength;
@@ -3243,11 +3299,11 @@ mod tests {
     // edges. Equal widths ⇒ a symmetric seam; degenerate widths ⇒ off.
     #[test]
     fn spine_uv_signs_and_sides() {
-        let (l, r) = super::spine_uv(800.0, 800.0);
+        let (l, r) = super::spine_uv(800.0, 800.0, 1.0);
         assert!(l > 0.0, "screen-left page shades its right edge (+)");
         assert!(r < 0.0, "screen-right page shades its left edge (−)");
         assert!((l + r).abs() < 1e-6, "equal widths ⇒ symmetric seam");
-        let (l, r) = super::spine_uv(0.0, 1.0);
+        let (l, r) = super::spine_uv(0.0, 1.0, 1.0);
         assert!(l == 0.0 && r == 0.0, "degenerate widths ⇒ no shadow");
     }
 
@@ -3255,14 +3311,14 @@ mod tests {
     // vanishes on a small page nor balloons when zoomed. Always ≤ the page (UV ≤ 1).
     #[test]
     fn spine_uv_px_clamps() {
-        let (l, _) = super::spine_uv(4000.0, 4000.0);
+        let (l, _) = super::spine_uv(4000.0, 4000.0, 1.0);
         assert!((l - super::SPINE_MAX_PX / 4000.0).abs() < 1e-6, "wide page hits the px cap");
-        let (l, _) = super::spine_uv(60.0, 60.0);
+        let (l, _) = super::spine_uv(60.0, 60.0, 1.0);
         assert!((l - super::SPINE_MIN_PX / 60.0).abs() < 1e-6, "narrow page hits the px floor");
-        let (l, _) = super::spine_uv(800.0, 800.0);
+        let (l, _) = super::spine_uv(800.0, 800.0, 1.0);
         assert!((l - super::SPINE_FRAC).abs() < 1e-6, "mid page uses the fraction");
         for w in [2.0_f32, 50.0, 240.0, 800.0, 4000.0] {
-            let (l, r) = super::spine_uv(w, w);
+            let (l, r) = super::spine_uv(w, w, 1.0);
             assert!(l <= 1.0 && -r <= 1.0, "w {w}: uv width {l} exceeds the page");
         }
     }
@@ -3481,6 +3537,7 @@ mod tests {
                 src_h,
                 gray: true,
                 path: crate::decode::ResizePath::GrayLinear,
+                color_detection: crate::decode::ColorDetectionOutcome::NotRun,
                 pixels: vec![0; 4],
             };
             let mut p = crate::page::PagePipeline::upload(&r.device, &r.queue, &img, &r.tex_pool, th);
@@ -3976,6 +4033,7 @@ impl Reader {
                 pool.set_waker(self.waker.clone());
                 pool.set_upscaler(self.upscaler.clone());
                 pool.set_sr_master_budget((self.sr_master_mb as usize) << 20);
+                pool.set_decode_options(self.decode_options);
                 self.pool = Some(pool);
                 self.source = Some(new);
                 // Re-pairing can move the anchor even though the file didn't.

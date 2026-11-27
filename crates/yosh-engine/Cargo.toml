@@ -22,6 +22,12 @@ avif = ["yosh-image/avif"]
 # no C toolchain, and no inference runtime linked). The `Upscaler` trait and the
 # SR lane are always built; without an installed add-on they stay inert.
 sr = ["yosh-image/aji", "dep:libloading"]
+# WebP SIMD (wpd's assembly kernels; nasm needed on x86-64). Owned by yosh-image.
+wpd-simd = ["yosh-image/wpd-simd"]
+# OGSOV/OGSOX ML colour-page detection. OFF by default: it pulls in the `mangacolor`
+# crate, whose build script converts the weight archive into ~6 MB of embedded assets.
+# The desktop shell enables it; `yosh-thumbnail` leaves it off.
+mangacolor = ["dep:mangacolor"]
 
 [dependencies]
 # The GPU-free imaging core: decoders, ICC, tone curves, HQ resize, page sources.
@@ -36,6 +42,7 @@ png = "0.18"
 # The info overlay names a JXL's pixel format (`meta.rs`).
 jxl-oxide = { version = "0.12", default-features = false }
 fast_image_resize = "6"
+mangacolor = { path = "../mangacolor", optional = true }
 # ICO container parsing (multi-image .ico → layered pages) and re-encoding.
 ico = "0.6"
 
