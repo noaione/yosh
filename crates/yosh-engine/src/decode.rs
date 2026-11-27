@@ -872,9 +872,9 @@ fn frames_to_page(
 /// path, with wpd's millisecond delays clamped like GIF's (sub-20 ms → 100 ms).
 fn webp_animation_to_page(bytes: &[u8], target_h: u32, resizer: &mut Resizer) -> Result<DecodedPage, String> {
     let mut out = Vec::new();
-    for (w, h, pixels, ms) in webp_frames(bytes)? {
-        let delay = if ms < 20 { 100 } else { ms };
-        out.push((downscale_rgba_frame(pixels, w, h, target_h, resizer)?, delay));
+    for f in webp_frames(bytes)? {
+        let delay = if f.delay_ms < 20 { 100 } else { f.delay_ms };
+        out.push((downscale_rgba_frame(f.rgba, f.w, f.h, target_h, resizer)?, delay));
     }
     if out.len() == 1 {
         Ok(DecodedPage::Still(out.pop().unwrap().0))

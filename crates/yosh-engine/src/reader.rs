@@ -1607,7 +1607,8 @@ impl Reader {
     /// (decoded at the intended target, yet the GPU still has to shrink it).
     pub fn anchor_resize_state(&self) -> Option<(&'static str, f32, bool)> {
         let src = self.source.as_ref()?;
-        if src.len() == 0 {
+        let len = src.len();
+        if len == 0 {
             return None;
         }
         let anchor = if self.scroll_mode { self.index } else { self.view_pages(self.index).0 };

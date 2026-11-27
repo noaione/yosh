@@ -474,9 +474,17 @@ fn webp_orientation(exif: Option<&[u8]>) -> u8 {
     exif_orientation(exif.map(|e| e.strip_prefix(b"Exif\0\0").unwrap_or(e)))
 }
 
-/// Every frame of a WebP as full-canvas RGBA8 (blend + dispose already applied by
-/// wpd's composited mode) with its duration in ms; a still is one frame.
-pub fn webp_frames(bytes: &[u8]) -> Result<Vec<(u32, u32, Vec<u8>, u32)>, String> {
+/// One composited WebP frame: full-canvas RGBA8 and how long to show it.
+pub struct WebpFrame {
+    pub w: u32,
+    pub h: u32,
+    pub rgba: Vec<u8>,
+    pub delay_ms: u32,
+}
+
+/// Every frame of a WebP (blend + dispose already applied by wpd's composited mode);
+/// a still is one frame.
+pub fn webp_frames(bytes: &[u8]) -> Result<Vec<WebpFrame>, String> {
     let mut decoder = WebPDecoder::new();
     decoder.set_format(WebpImageFormat::Rgba).map_err(|e| format!("wpd format error: {e}"))?;
     decoder.set_options(WebPOptions::default()).map_err(|e| format!("wpd options error: {e}"))?;
@@ -484,7 +492,7 @@ pub fn webp_frames(bytes: &[u8]) -> Result<Vec<(u32, u32, Vec<u8>, u32)>, String
     let mut out = Vec::new();
     while let Some(picture) = decoder.next_frame().map_err(|e| format!("wpd frame error: {e}"))? {
         let (w, h, pixels) = copy_webp_rgba(&picture)?;
-        out.push((w, h, pixels, u32::try_from(picture.duration()).unwrap_or(0)));
+        out.push(WebpFrame { w, h, rgba: pixels, delay_ms: u32::try_from(picture.duration()).unwrap_or(0) });
     }
     if out.is_empty() {
         return Err("webp: animation decoded no frames".into());
@@ -1371,10 +1379,10 @@ mod cmyk_tests {
         assert_eq!(animation(anim), Some(Animation::Webp));
         let frames = webp_frames(anim).unwrap();
         assert_eq!(frames.len(), 3, "all composited frames kept");
-        let first = |i: usize| [frames[i].2[0], frames[i].2[1], frames[i].2[2], frames[i].2[3]];
+        let first = |i: usize| [frames[i].rgba[0], frames[i].rgba[1], frames[i].rgba[2], frames[i].rgba[3]];
         assert_eq!(first(0), [255, 0, 0, 255]);
         assert_eq!(first(1), [0, 255, 0, 255]);
         assert_eq!(first(2), [0, 0, 255, 255]);
-        assert!(frames.iter().all(|f| f.3 == 100), "100 ms delays");
+        assert!(frames.iter().all(|f| f.delay_ms == 100), "100 ms delays");
     }
 }
