@@ -490,6 +490,7 @@ pub static KO: Strings = Strings {
             "90° 회전",
             "Explorer에서 보기",
             "종료/닫기",
+            "이 책의 AI 업스케일링 켜기/끄기",
         ],
         status_set: |action, binding| format!("{action} → {binding}"),
         status_conflict: |action| {

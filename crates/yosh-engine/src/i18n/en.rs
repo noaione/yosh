@@ -495,6 +495,7 @@ pub static EN: Strings = Strings {
             "Rotate 90°",
             "Show in Explorer",
             "Quit/Close",
+            "AI upscaling on/off for this book",
         ],
         status_set: |action, binding| format!("{action} → {binding}"),
         status_conflict: |action| format!("Conflict with “{action}” — remove or reassign it first"),

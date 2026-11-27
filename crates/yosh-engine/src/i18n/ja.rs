@@ -505,6 +505,7 @@ pub static JA: Strings = Strings {
             "90°回転",
             "Explorer で表示",
             "終了/閉じる",
+            "この本の AI アップスケールのオン/オフ",
         ],
         status_set: |action, binding| format!("{action} → {binding}"),
         status_conflict: |action| {

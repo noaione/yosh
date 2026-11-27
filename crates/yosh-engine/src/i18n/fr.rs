@@ -524,6 +524,7 @@ pub static FR: Strings = Strings {
             "Pivoter de 90°",
             "Afficher dans l’Explorateur",
             "Quitter/Fermer",
+            "agrandissement par IA activé/désactivé pour ce livre",
         ],
         status_set: |action, binding| format!("{action} → {binding}"),
         status_conflict: |action| {

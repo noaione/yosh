@@ -511,6 +511,7 @@ pub static RU: Strings = Strings {
             "Повернуть на 90°",
             "Показать в Проводнике",
             "Выйти/Закрыть",
+            "вкл/выкл ИИ-масштабирование для этой книги",
         ],
         status_set: |action, binding| format!("{action} → {binding}"),
         status_conflict: |action| {

@@ -516,6 +516,7 @@ pub static ES: Strings = Strings {
             "Girar 90°",
             "Mostrar en el Explorador",
             "Salir/Cerrar",
+            "activar/desactivar el escalado con IA en este libro",
         ],
         status_set: |action, binding| format!("{action} → {binding}"),
         status_conflict: |action| {

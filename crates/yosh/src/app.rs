@@ -13,7 +13,7 @@ use winit::event::{
     ElementState, KeyEvent, MouseButton, MouseScrollDelta, Touch, TouchPhase, WindowEvent,
 };
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
-use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
 use fast_image_resize::Resizer;
@@ -24,18 +24,21 @@ use crate::addon_setup;
 use crate::addon_store;
 use crate::config;
 use crate::gpu::Gpu;
-use crate::library::{cover_bytes, Library, VolKind};
+use crate::hotkeys::{self, Action, CaptureMode, HotkeyRequest, KeyBinding};
+use crate::library::{Library, VolKind, cover_bytes};
 use crate::profiles::{self, ProfileId, Profiles};
-use yosh_engine::gesture::{GestureCtx, GestureEvent, Phase, TouchGestures};
-use yosh_engine::i18n::{self, tr, Lang};
-use yosh_engine::page::{FitMode, PagePipeline};
-use yosh_engine::pool::{DecodePool, Waker};
-use yosh_engine::source::{is_image_ext, FolderSource, PageSource, RarSource, SevenzSource, ZipSource};
-use yosh_engine::layout::Layout;
-use yosh_engine::reader::{Budget, DeviceTier, Direction, Reader, Viewport};
-use yosh_engine::texpool::TexturePool;
 use crate::ui::{self, UiState};
 use crate::update;
+use yosh_engine::gesture::{GestureCtx, GestureEvent, Phase, TouchGestures};
+use yosh_engine::i18n::{self, Lang, tr};
+use yosh_engine::layout::Layout;
+use yosh_engine::page::{FitMode, PagePipeline};
+use yosh_engine::pool::{DecodePool, Waker};
+use yosh_engine::reader::{Budget, DeviceTier, Direction, Reader, Viewport};
+use yosh_engine::source::{
+    FolderSource, PageSource, RarSource, SevenzSource, ZipSource, is_image_ext,
+};
+use yosh_engine::texpool::TexturePool;
 
 /// Memory (MB) the reader may spend on its page cache + GPU textures. A slice of
 /// system RAM on the desktop; an Android shell would pass its per-app heap class.
@@ -134,6 +137,26 @@ fn effective_tier(perf: config::PerfPref, on_battery: bool) -> DeviceTier {
     })
 }
 
+/// ML color detection costs enough CPU to be wrong for an unplugged laptop or an
+/// explicit Low profile. Keep the saved preference intact; this only selects the
+/// decoder policy currently applied to workers.
+fn effective_decode_options(
+    color_detection: config::ColorDetectionPref,
+    perf: config::PerfPref,
+    on_battery: bool,
+) -> yosh_engine::decode::DecodeOptions {
+    if matches!(
+        color_detection,
+        config::ColorDetectionPref::Ml | config::ColorDetectionPref::Ogsox
+    ) && ((perf == config::PerfPref::Auto && on_battery)
+        || effective_tier(perf, on_battery) == DeviceTier::Low)
+    {
+        config::ColorDetectionPref::Traditional.decode_options()
+    } else {
+        color_detection.decode_options()
+    }
+}
+
 /// How often `Auto` re-checks the power source. The probe is one syscall, so the
 /// interval is belt-and-braces rather than a cost concern: it keeps the check off
 /// the per-frame path during a fast seek, and a plug/unplug taking up to this long
@@ -209,7 +232,13 @@ struct Playback {
 
 impl Default for Playback {
     fn default() -> Self {
-        Playback { hidden: false, playing: true, page: None, frame: 0, last: Instant::now() }
+        Playback {
+            hidden: false,
+            playing: true,
+            page: None,
+            frame: 0,
+            last: Instant::now(),
+        }
     }
 }
 
@@ -238,8 +267,9 @@ struct State {
     /// zoom would tear through the ladder. Reset whenever the wheel reverses.
     zoom_notches: f32,
     mouse_down: bool,
-    drag_dist: f32, // accumulated drag distance, to distinguish click from pan
+    drag_dist: f32,         // accumulated drag distance, to distinguish click from pan
     cursor_in_window: bool, // gates the edge-hover navigation arrows
+    modifiers: ModifiersState,
     last_mid_click: Option<Instant>, // middle-zone double-click → fullscreen
 
     /// The shared touch state machine (finger bookkeeping, lock thresholds,
@@ -287,6 +317,9 @@ struct State {
     /// language switch's font read still in flight (installed when it lands).
     font_lang: Lang,
     font_load: Option<std::thread::JoinHandle<Vec<CjkFont>>>,
+    /// Window move/resize happened; snapshot after event batch, when Windows has
+    /// updated maximized state. Immediate resize handling can observe stale state.
+    geometry_dirty: bool,
     volume_key: Option<String>,
     /// Visible page(s) the Tab info overlay text was built for, as
     /// `Reader::visible_pages` reports them (None = rebuild needed).
@@ -358,8 +391,6 @@ struct State {
     profiles: Profiles,
     profile: ProfileId,
     profile_off: bool,
-    /// Shift is down (Shift+1..3 pick a built-in profile; Ctrl is `ctrl_held`).
-    shift_held: bool,
     // Installing the add-on (`addon_setup.rs`): the running install, its latest
     // progress, and the last failure. `addon_installed` / `addon_update` cache the
     // folder's state (refreshed by `start_upscaler`), so the panel doesn't stat
@@ -464,7 +495,11 @@ type WatchInstall = (u64, Option<(notify::RecommendedWatcher, Option<PathBuf>)>)
 /// it was gathered for, and one `(page index, rows)` block per visible page. The
 /// two tags let the main thread drop a result it has already moved past — a volume
 /// switch bumps the generation, a page turn changes the key.
-type InfoRows = (u64, (usize, Option<usize>), Vec<(usize, Vec<(String, String)>)>);
+type InfoRows = (
+    u64,
+    (usize, Option<usize>),
+    Vec<(usize, Vec<(String, Option<String>)>)>,
+);
 
 /// Bump `key` to the front of the most-recently-read list (newest first), drop any
 /// older duplicate, and cap the length. Generic over the key string so the resume
@@ -516,7 +551,11 @@ fn build_source(path: &Path, resume: Option<usize>) -> Built {
                         .file_name()
                         .and_then(|n| n.to_str())
                         .and_then(|n| s.index_of_name(n));
-                    (Arc::new(s) as Arc<dyn PageSource>, parent.to_path_buf(), start)
+                    (
+                        Arc::new(s) as Arc<dyn PageSource>,
+                        parent.to_path_buf(),
+                        start,
+                    )
                 })
                 .map_err(|e| e.to_string())
         }
@@ -640,9 +679,15 @@ fn load_cjk_fonts(lang: Lang) -> Vec<CjkFont> {
         return vec![(b, lang.cjk_face(), JP_Y_OFFSET)];
     }
     let own: &[&str] = match lang {
-        Lang::ZhHans => &[r"C:\Windows\Fonts\msyh.ttc", "/Library/Fonts/Hiragino Sans GB.ttc"],
+        Lang::ZhHans => &[
+            r"C:\Windows\Fonts\msyh.ttc",
+            "/Library/Fonts/Hiragino Sans GB.ttc",
+        ],
         Lang::ZhHant => &[r"C:\Windows\Fonts\msjh.ttc"],
-        Lang::Ko => &[r"C:\Windows\Fonts\malgun.ttf", "/Library/Fonts/AppleSDGothicNeo.ttc"],
+        Lang::Ko => &[
+            r"C:\Windows\Fonts\malgun.ttf",
+            "/Library/Fonts/AppleSDGothicNeo.ttc",
+        ],
         // Latin / Cyrillic UIs: egui's own font draws the UI; CJK is file names only.
         _ => &[],
     };
@@ -781,11 +826,11 @@ fn window_icon() -> Option<winit::window::Icon> {
 #[cfg(windows)]
 fn bind_exe_icon(window: &Window) {
     use std::os::windows::ffi::OsStrExt;
-    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::UI::Shell::ExtractIconExW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GCLP_HICON, GCLP_HICONSM, ICON_BIG, ICON_SMALL, SendMessageW, SetClassLongPtrW, WM_SETICON,
     };
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     let hwnd = match window.window_handle().map(|h| h.as_raw()) {
         Ok(RawWindowHandle::Win32(h)) => h.hwnd.get() as *mut core::ffi::c_void,
@@ -794,7 +839,11 @@ fn bind_exe_icon(window: &Window) {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    let wide: Vec<u16> = exe.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let wide: Vec<u16> = exe
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
 
     let mut large: *mut core::ffi::c_void = std::ptr::null_mut();
     let mut small: *mut core::ffi::c_void = std::ptr::null_mut();
@@ -831,7 +880,11 @@ fn reveal_in_explorer(path: &std::path::Path) {
     };
     use windows_sys::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
 
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
     std::thread::spawn(move || unsafe {
         let _ = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
         let pidl = ILCreateFromPathW(wide.as_ptr());
@@ -1000,7 +1053,9 @@ impl ApplicationHandler for App {
         // pinned choice overrides both. `for_tier(High, ..)` *is* `derive(..)` —
         // pinned by the engine's `for_tier_high_is_exactly_derive` — so a plugged-in
         // machine on `Auto` gets exactly the budget it always got.
-        let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
         let mem_budget_mb = detect_mem_budget_mb();
         let on_battery = on_battery().unwrap_or(false);
         let tier = effective_tier(settings.perf, on_battery);
@@ -1070,7 +1125,10 @@ impl ApplicationHandler for App {
         // the `state.as_mut()` early-return above handles a re-entered `resumed`, and
         // the desktop shell builds `State` exactly once.
         let open_tx = self.open_tx.clone();
-        let open_rx = self.open_rx.take().expect("desktop resumed builds State once");
+        let open_rx = self
+            .open_rx
+            .take()
+            .expect("desktop resumed builds State once");
         // Channels for sibling-volume prescans and the off-thread Tab info overlay.
         let (sib_tx, sib_rx) = std::sync::mpsc::channel();
         let (info_tx, info_rx) = std::sync::mpsc::channel();
@@ -1116,6 +1174,9 @@ impl ApplicationHandler for App {
         reader.transition_enabled = settings.page_transition_enabled;
         reader.fit_no_upscale = settings.no_stretch;
         reader.spine_strength = effective_spine(&settings);
+        reader.spine_width = settings.spine_shadow_width;
+        reader.decode_options =
+            effective_decode_options(settings.color_detection, settings.perf, on_battery);
         // Decode→UI wakeup: a worker that finishes a page schedules the frame that
         // draws it (winit's `request_redraw` is thread-safe), so the loop doesn't
         // have to keep drawing on the chance that one landed. Set once here and
@@ -1146,6 +1207,7 @@ impl ApplicationHandler for App {
             mouse_down: false,
             drag_dist: 0.0,
             cursor_in_window: false,
+            modifiers: ModifiersState::empty(),
             last_mid_click: None,
             gestures: TouchGestures::new(),
             win_geom: settings.window.map(|w| (w.x, w.y, w.w, w.h)),
@@ -1156,6 +1218,7 @@ impl ApplicationHandler for App {
             on_battery,
             power_checked: Instant::now(),
             applied_tier: tier,
+            geometry_dirty: false,
             settings,
             system_dark,
             volume_key: None,
@@ -1189,7 +1252,6 @@ impl ApplicationHandler for App {
             profiles: Profiles::default(),
             profile: ProfileId::Balanced,
             profile_off: false,
-            shift_held: false,
             addon_job: None,
             addon_progress: None,
             addon_error: None,
@@ -1302,10 +1364,9 @@ impl ApplicationHandler for App {
                 } else {
                     state.unpark();
                 }
+                state.geometry_dirty = true;
             }
-            // Geometry is sampled in `render`, not here — see
-            // `record_window_geometry` for why the event-time state is unreliable.
-            WindowEvent::Moved(_) => {}
+            WindowEvent::Moved(_) => state.geometry_dirty = true,
             // OS switched day/night: refresh the cached flag so a `System` theme
             // follows it (buys_frame below repaints the chrome).
             WindowEvent::ThemeChanged(theme) => {
@@ -1313,9 +1374,41 @@ impl ApplicationHandler for App {
             }
             WindowEvent::DroppedFile(path) => state.ui.pending_open = Some(path),
             WindowEvent::RedrawRequested => state.render(),
-            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
-                if let Some(action) = action_from(&event, state.ctrl_held, state.shift_held)
+            // winit synthesizes presses for keys already held when focus returns.
+            // Treating those as shortcuts makes e.g. Flameshot's Ctrl+C fire KeyC
+            // after its overlay closes and focus comes back to yosh.
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } if event.state == ElementState::Pressed => {
+                let command_modified = state.modifiers.control_key()
+                    || state.modifiers.alt_key()
+                    || state.modifiers.super_key();
+                // AI-upscaling profile chords (Shift+1..3, Ctrl+1..9, either +0) are fixed,
+                // not part of the remappable map: they are chords, and `command_modified`
+                // below would otherwise swallow the Ctrl ones.
+                if state.ui.hotkeys_capture.is_none()
+                    && let Some(profile) = profile_chord(&event, state.modifiers)
+                {
+                    if !response.consumed {
+                        state.use_profile(profile);
+                    }
+                } else if command_modified {
+                    // Ctrl/Alt/Super combinations belong to focused tools and OS chrome.
+                } else if let Some((action, mode)) = state.ui.hotkeys_capture
                     && !response.consumed
+                {
+                    // Capture has explicit priority: the key goes to the binding
+                    // dialog, never to a reader action.
+                    state.handle_hotkey_capture(&event, action, mode);
+                } else if is_escape(&event) && state.close_top_overlay() {
+                    // Escape closes focused app chrome before it can quit the app.
+                } else if let Some(action) = state.settings.hotkeys.resolve(
+                    event.physical_key,
+                    &event.logical_key,
+                    state.modifiers,
+                ) && !response.consumed
                 {
                     if matches!(action, Action::Quit) {
                         // Immediate exit, skipping destructor teardown — see
@@ -1370,15 +1463,14 @@ impl ApplicationHandler for App {
             // is modifier *state*, not a keypress, and the wheel needs it on the frame
             // the notch arrives.
             WindowEvent::ModifiersChanged(m) => {
-                state.ctrl_held = m.state().control_key();
-                state.shift_held = m.state().shift_key();
+                state.modifiers = m.state();
+                state.ctrl_held = state.modifiers.control_key();
             }
             WindowEvent::Focused(false) => {
                 state.cursor_in_window = false;
                 // A Ctrl-held alt-tab releases the key while we're unfocused, so the
                 // flag would stay stuck on until the next ModifiersChanged.
                 state.ctrl_held = false;
-                state.shift_held = false;
             }
             WindowEvent::Occluded(true) => {
                 state.cursor_in_window = false;
@@ -1418,6 +1510,11 @@ impl ApplicationHandler for App {
         let mut next: Option<Instant> = None;
         // `about_to_wait` also runs before `resumed` has built the window/state.
         if let Some(state) = self.state.as_mut() {
+            // Window state is reliable only after this event batch finishes.
+            if state.geometry_dirty {
+                state.record_window_geometry();
+                state.geometry_dirty = false;
+            }
             let now = Instant::now();
             let mut due = false;
             for deadline in state.deadlines().into_iter().flatten() {
@@ -1450,44 +1547,6 @@ impl ApplicationHandler for App {
     }
 }
 
-enum Action {
-    Forward,
-    Backward,
-    Left,
-    Right,
-    First,
-    Last,
-    CycleFit,
-    ToggleDir,
-    ToggleLayout,
-    ToggleScroll,
-    ZoomIn,
-    ZoomOut,
-    // View presets (number keys): each sets a complete page-flip view at once.
-    PresetWindow,
-    PresetWidth,
-    PresetActual,
-    PresetSpreadLtr,
-    PresetSpreadRtl,
-    ToggleHelp,
-    ToggleFullscreen,
-    ToggleSpreadOffset,
-    ToggleInfo,
-    ToggleSeekbar,
-    TogglePageTransition,
-    ToggleStretch,
-    ToggleUpscale,
-    /// Shift+1..3 (built-in), Ctrl+1..9 (custom): switch the AI-upscaling
-    /// profile; `None` (Shift/Ctrl+0) switches upscaling off.
-    UseProfile(Option<ProfileId>),
-    ToggleAnimBar,
-    PrevVolume,
-    NextVolume,
-    Rotate,
-    ShowInExplorer,
-    Quit,
-}
-
 fn top_row_digit(c: KeyCode) -> Option<u8> {
     use KeyCode::*;
     Some(match c {
@@ -1518,68 +1577,14 @@ fn profile_key(n: u8, ctrl: bool) -> Option<Option<ProfileId>> {
     }
 }
 
-/// Map a key event to an action, preferring the physical key but falling back to
-/// the logical key (covers injected events without scancodes). Vertical keys are
-/// absolute (forward/backward); horizontal keys are resolved by reading direction.
-fn action_from(ev: &KeyEvent, ctrl: bool, shift: bool) -> Option<Action> {
-    // Shift/Ctrl + a top-row digit: the AI-upscaling profiles, as in
-    // mpv-AnimeJaNai. Never the bare digits' view presets. Not the number pad,
-    // whose Shift turns into the navigation keys with Num Lock on.
-    if (ctrl || shift)
-        && let PhysicalKey::Code(c) = ev.physical_key
-        && let Some(n) = top_row_digit(c)
-    {
-        return profile_key(n, ctrl).map(Action::UseProfile);
+/// The profile switch a Shift/Ctrl + top-row digit chord asks for, if `ev` is one. Not
+/// the number pad, whose Shift turns into the navigation keys with Num Lock on.
+fn profile_chord(ev: &KeyEvent, mods: ModifiersState) -> Option<Option<ProfileId>> {
+    if !(mods.control_key() || mods.shift_key()) {
+        return None;
     }
-    if let PhysicalKey::Code(c) = ev.physical_key {
-        match c {
-            KeyCode::ArrowDown | KeyCode::Space | KeyCode::PageDown => return Some(Action::Forward),
-            KeyCode::ArrowUp | KeyCode::PageUp => return Some(Action::Backward),
-            KeyCode::ArrowRight => return Some(Action::Right),
-            KeyCode::ArrowLeft => return Some(Action::Left),
-            KeyCode::Home => return Some(Action::First),
-            KeyCode::End => return Some(Action::Last),
-            KeyCode::KeyD => return Some(Action::ToggleDir),
-            KeyCode::KeyS => return Some(Action::ToggleLayout),
-            KeyCode::KeyO => return Some(Action::ToggleSpreadOffset),
-            KeyCode::KeyC => return Some(Action::ToggleScroll),
-            KeyCode::KeyB => return Some(Action::ToggleSeekbar),
-            KeyCode::KeyT => return Some(Action::TogglePageTransition),
-            KeyCode::KeyZ => return Some(Action::ToggleStretch),
-            KeyCode::KeyU => return Some(Action::ToggleUpscale),
-            KeyCode::KeyG => return Some(Action::ToggleAnimBar),
-            KeyCode::KeyE => return Some(Action::ShowInExplorer),
-            KeyCode::KeyR => return Some(Action::Rotate),
-            KeyCode::Equal | KeyCode::NumpadAdd => return Some(Action::ZoomIn),
-            KeyCode::Minus | KeyCode::NumpadSubtract => return Some(Action::ZoomOut),
-            KeyCode::Digit9 | KeyCode::Numpad9 => return Some(Action::PresetWindow),
-            KeyCode::Digit8 | KeyCode::Numpad8 => return Some(Action::PresetWidth),
-            KeyCode::Digit7 | KeyCode::Numpad7 => return Some(Action::PresetSpreadLtr),
-            KeyCode::Digit6 | KeyCode::Numpad6 => return Some(Action::PresetSpreadRtl),
-            KeyCode::Digit0 | KeyCode::Numpad0 => return Some(Action::PresetActual),
-            KeyCode::F1 => return Some(Action::ToggleHelp),
-            KeyCode::KeyI => return Some(Action::ToggleInfo),
-            KeyCode::F11 => return Some(Action::ToggleFullscreen),
-            KeyCode::Escape => return Some(Action::Quit),
-            KeyCode::BracketLeft => return Some(Action::PrevVolume),
-            KeyCode::BracketRight => return Some(Action::NextVolume),
-            _ => {}
-        }
-    }
-    if let Key::Named(n) = &ev.logical_key {
-        match n {
-            NamedKey::ArrowDown | NamedKey::PageDown => return Some(Action::Forward),
-            NamedKey::ArrowUp | NamedKey::PageUp => return Some(Action::Backward),
-            NamedKey::ArrowRight => return Some(Action::Right),
-            NamedKey::ArrowLeft => return Some(Action::Left),
-            NamedKey::Home => return Some(Action::First),
-            NamedKey::End => return Some(Action::Last),
-            NamedKey::F1 => return Some(Action::ToggleHelp),
-            NamedKey::Escape => return Some(Action::Quit),
-            _ => {}
-        }
-    }
-    None
+    let PhysicalKey::Code(c) = ev.physical_key else { return None };
+    profile_key(top_row_digit(c)?, mods.control_key())
 }
 
 /// Gather display info for page `index` (Tab overlay): reads the page bytes once
@@ -1587,9 +1592,8 @@ fn action_from(ev: &KeyEvent, ctrl: bool, shift: bool) -> Option<Action> {
 /// source, because it runs on a **background** thread — `read_page` and `modified`
 /// are disk I/O, and on a RAR still decompressing `read_page` blocks until that
 /// entry lands, which would freeze the UI for as long as the extraction takes.
-/// The cache-derived "LQ tier" row needs no I/O and is appended by the main
-/// thread when this result is applied.
-fn page_info(src: &dyn PageSource, index: usize) -> Vec<(String, String)> {
+/// Cache- and view-derived rows are appended and refreshed by the main thread.
+fn page_info(src: &dyn PageSource, index: usize) -> Vec<(String, Option<String>)> {
     let name = src.name(index).to_string();
     let bytes = src.read_page(index).ok();
     let (res, fmt, size, color) = match &bytes {
@@ -1604,7 +1608,12 @@ fn page_info(src: &dyn PageSource, index: usize) -> Vec<(String, String)> {
                 .as_deref()
                 .and_then(yosh_engine::icc::describe)
                 .unwrap_or_else(|| "—".to_string());
-            (res, detail, yosh_engine::meta::human_size(b.len() as u64), color)
+            (
+                res,
+                detail,
+                yosh_engine::meta::human_size(b.len() as u64),
+                color,
+            )
         }
         None => (
             "—".to_string(),
@@ -1615,17 +1624,80 @@ fn page_info(src: &dyn PageSource, index: usize) -> Vec<(String, String)> {
     };
     let modified = src.modified(index).unwrap_or_else(|| "—".to_string());
     vec![
-        (tr().info_file.to_string(), name),
-        (tr().info_page.to_string(), format!("{} / {}", index + 1, src.len())),
-        (tr().info_size.to_string(), size),
-        (tr().info_modified.to_string(), modified),
-        (tr().info_resolution.to_string(), res),
-        (tr().info_format.to_string(), fmt),
-        (tr().info_color.to_string(), color),
+        (tr().info_file.to_string(), Some(name)),
+        (
+            tr().info_page.to_string(),
+            Some(format!("{} / {}", index + 1, src.len())),
+        ),
+        (tr().info_size.to_string(), Some(size)),
+        (tr().info_modified.to_string(), Some(modified)),
+        (tr().info_resolution.to_string(), Some(res)),
+        (tr().info_format.to_string(), Some(fmt)),
+        (tr().info_color.to_string(), Some(color)),
     ]
 }
 
+fn is_escape(ev: &KeyEvent) -> bool {
+    matches!(ev.physical_key, PhysicalKey::Code(KeyCode::Escape))
+        || matches!(&ev.logical_key, Key::Named(NamedKey::Escape))
+}
+
 impl State {
+    fn close_top_overlay(&mut self) -> bool {
+        if self.ui.jump_open {
+            self.ui.jump_open = false;
+        } else if self.ui.settings_open {
+            self.ui.settings_open = false;
+        } else if self.ui.hotkeys_open {
+            self.ui.hotkeys_open = false;
+        } else if self.ui.help_open {
+            self.ui.help_open = false;
+        } else {
+            return false;
+        }
+        true
+    }
+
+    /// Handle a key press while the Hotkeys page's capture prompt is active.
+    /// Command-modified, modifier-only, and unidentified keys are rejected (they
+    /// can't become bindings); a valid key — including `Esc` — stages a typed
+    /// `HotkeyRequest` the app validates and commits after the egui frame.
+    /// Cancellation is via the prompt's Cancel button, not `Esc`, so `Esc`
+    /// itself can be bound.
+    fn handle_hotkey_capture(&mut self, ev: &KeyEvent, action: Action, mode: CaptureMode) {
+        let code = match ev.physical_key {
+            PhysicalKey::Code(c) => c,
+            _ => {
+                // Dead keys, IME composition, and unidentified virtual keys
+                // can't become bindings.
+                self.ui.hotkeys_status = Some(tr().hotkeys.unsupported_key.to_string());
+                return;
+            }
+        };
+        let m = self.modifiers;
+        if m.control_key() || m.alt_key() || m.super_key() {
+            self.ui.hotkeys_status = Some(tr().hotkeys.command_modifiers.to_string());
+            return;
+        }
+        if hotkeys::is_modifier_key(code) {
+            self.ui.hotkeys_status = Some(tr().hotkeys.modifier_only.to_string());
+            return;
+        }
+        let binding = KeyBinding {
+            code,
+            ctrl: false,
+            alt: false,
+            shift: m.shift_key(),
+            super_: false,
+        };
+        self.ui.hotkeys_capture = None;
+        self.ui.hotkey_req = Some(HotkeyRequest::Set {
+            action,
+            mode,
+            binding,
+        });
+    }
+
     fn apply_action(&mut self, action: Action) {
         match action {
             Action::Forward => {
@@ -1646,10 +1718,20 @@ impl State {
             }
             // In RTL, "left" advances the story; in LTR, "right" does. (Page-flip only.)
             Action::Right if !self.reader.scroll_mode => {
-                self.reader.step(if self.reader.direction == Direction::Ltr { 1 } else { -1 });
+                self.reader
+                    .step(if self.reader.direction == Direction::Ltr {
+                        1
+                    } else {
+                        -1
+                    });
             }
             Action::Left if !self.reader.scroll_mode => {
-                self.reader.step(if self.reader.direction == Direction::Ltr { -1 } else { 1 });
+                self.reader
+                    .step(if self.reader.direction == Direction::Ltr {
+                        -1
+                    } else {
+                        1
+                    });
             }
             Action::Right | Action::Left => {}
             Action::First => self.reader.goto(0),
@@ -1684,12 +1766,8 @@ impl State {
             Action::PresetWindow => self.apply_view(FitMode::Window, false, None),
             Action::PresetWidth => self.apply_view(FitMode::Width, false, None),
             Action::PresetActual => self.apply_view(FitMode::Actual, false, None),
-            Action::PresetSpreadLtr => {
-                self.apply_view(FitMode::Window, true, Some(Direction::Ltr))
-            }
-            Action::PresetSpreadRtl => {
-                self.apply_view(FitMode::Window, true, Some(Direction::Rtl))
-            }
+            Action::PresetSpreadLtr => self.apply_view(FitMode::Window, true, Some(Direction::Ltr)),
+            Action::PresetSpreadRtl => self.apply_view(FitMode::Window, true, Some(Direction::Rtl)),
             Action::ToggleDir => {
                 self.reader.direction = match self.reader.direction {
                     Direction::Ltr => Direction::Rtl,
@@ -1697,7 +1775,9 @@ impl State {
                 };
                 self.settings.direction_rtl = self.reader.direction == Direction::Rtl;
                 config::save(&self.settings);
-                self.toast((tr().toast_direction)(i18n::dir_short(self.reader.direction)));
+                self.toast((tr().toast_direction)(i18n::dir_short(
+                    self.reader.direction,
+                )));
             }
             Action::ToggleLayout => {
                 self.reader.layout = self.reader.layout.toggled();
@@ -1737,6 +1817,13 @@ impl State {
                     tr().toast_seekbar_off
                 });
             }
+            Action::TogglePageJump => {
+                if let Some(src) = &self.reader.source {
+                    self.ui.jump_text =
+                        (self.reader.index.min(src.len().saturating_sub(1)) + 1).to_string();
+                    self.ui.jump_open = true;
+                }
+            }
             Action::TogglePageTransition => {
                 self.settings.page_transition_enabled = !self.settings.page_transition_enabled;
                 self.reader.transition_enabled = self.settings.page_transition_enabled;
@@ -1749,7 +1836,16 @@ impl State {
             }
             Action::ToggleStretch => self.toggle_stretch(),
             Action::ToggleUpscale => self.toggle_upscale(),
-            Action::UseProfile(p) => self.use_profile(p),
+            Action::ToggleSpineShadow => {
+                self.settings.spine_shadow_enabled = !self.settings.spine_shadow_enabled;
+                self.reader.spine_strength = effective_spine(&self.settings);
+                config::save(&self.settings);
+                self.toast(if self.settings.spine_shadow_enabled {
+                    tr().toast_spine_on
+                } else {
+                    tr().toast_spine_off
+                });
+            }
             Action::ToggleAnimBar => self.playback.hidden = !self.playback.hidden,
             Action::ToggleFullscreen => {
                 let fs = match self.window.fullscreen() {
@@ -2173,22 +2269,12 @@ impl State {
         }
     }
 
-    /// Snapshot the window's restored (non-maximized, non-fullscreen) geometry and
-    /// whether it is maximized. `win_geom` keeps the last *normal* rect, which is
-    /// what an un-maximize should return to, and what we persist.
-    ///
-    /// **Called once per frame from `render`, never from the event handlers.** On
-    /// Windows a maximize delivers `WM_MOVE` before `WM_SIZE`, and winit only sets
-    /// its `MAXIMIZED` flag while handling `WM_SIZE` — so a `Moved` handler sees
-    /// `is_maximized() == false` alongside the already-maximized rect and records
-    /// the filled-screen rect as the restore target. (That poisoned the saved
-    /// geometry: the window reopened correctly maximized, but un-maximizing landed
-    /// on a near-fullscreen rect, and exiting from fullscreen reopened *windowed*
-    /// at that size.) By render time both messages have been processed, so the
-    /// maximized flag and the rect agree.
+    /// Persist the current position + settings (called on close).
+    /// Snapshot the window's restored (non-maximized, non-fullscreen) geometry.
+    /// Maximizing/fullscreen reports the filled-screen rect, which we don't want
+    /// as the restore target, so those states are skipped — `win_geom` keeps the
+    /// last normal rect, which is exactly what we persist.
     fn record_window_geometry(&mut self) {
-        // Fullscreen reports the filled-screen rect and hides the underlying
-        // maximized state, so leave both snapshots alone and keep what we had.
         if self.window.fullscreen().is_some() {
             return;
         }
@@ -2206,14 +2292,18 @@ impl State {
     }
 
     fn persist(&mut self) {
-        if let Some(k) = &self.volume_key {
-            self.settings.last_pages.insert(k.clone(), self.reader.index);
+        if self.geometry_dirty {
+            self.record_window_geometry();
+            self.geometry_dirty = false;
         }
-        // Save geometry + the maximized flag. Both come from the per-frame snapshot:
-        // `win_geom` holds the last *normal* rect (so an un-maximize after restart
-        // returns to the right size/position) and `win_maximized` is the last state
-        // seen outside fullscreen (so quitting from fullscreen still reopens
-        // maximized rather than windowed at the filled-screen size).
+        if let Some(k) = &self.volume_key {
+            self.settings
+                .last_pages
+                .insert(k.clone(), self.reader.index);
+        }
+        // Save geometry + the current maximized flag. `win_geom` already holds the
+        // restored rect (it's only updated while normal), so an un-maximize after
+        // restart returns to the right size/position.
         if let Some((x, y, w, h)) = self.win_geom {
             self.settings.window = Some(config::WindowState {
                 x,
@@ -2257,9 +2347,11 @@ impl State {
         let Some(pos) = self.egui_ctx.input(|i| i.pointer.interact_pos()) else {
             return false;
         };
-        self.egui_ctx
-            .layer_id_at(pos)
-            .is_some_and(|l| Self::WHEEL_PASSTHROUGH.iter().any(|&id| l.id == egui::Id::new(id)))
+        self.egui_ctx.layer_id_at(pos).is_some_and(|l| {
+            Self::WHEEL_PASSTHROUGH
+                .iter()
+                .any(|&id| l.id == egui::Id::new(id))
+        })
     }
 
     /// Wheel notches this delta is worth. A mouse's detent is one `LineDelta`; a
@@ -2285,7 +2377,10 @@ impl State {
             if steps == 0 {
                 return;
             }
-            let focal = (self.cursor_x as f32, self.cursor_y as f32 - self.top_inset_px());
+            let focal = (
+                self.cursor_x as f32,
+                self.cursor_y as f32 - self.top_inset_px(),
+            );
             for _ in 0..steps.abs() {
                 self.reader.zoom_to_preset_about(steps > 0, Some(focal));
             }
@@ -2329,7 +2424,10 @@ impl State {
         let now = Instant::now();
         // True once we've been parked at an edge long enough that a further
         // scroll should flip (the hard stop the user has to keep scrolling past).
-        let dwelt = self.reader.pan_edge_at.is_some_and(|t| now.duration_since(t) >= EDGE_DWELL);
+        let dwelt = self
+            .reader
+            .pan_edge_at
+            .is_some_and(|t| now.duration_since(t) >= EDGE_DWELL);
         if next > maxp + 0.5 {
             if cur >= maxp - 0.5 {
                 // Parked at the top: flip to the previous page only after dwelling.
@@ -2433,7 +2531,10 @@ impl State {
                 // Grab-and-throw: release velocity from the recent samples, on the
                 // same rule (and dt floor) as a finger release.
                 let now = Instant::now();
-                let (vx, vy) = self.gestures.samples.velocity(now, self.cursor_x, self.cursor_y);
+                let (vx, vy) = self
+                    .gestures
+                    .samples
+                    .velocity(now, self.cursor_x, self.cursor_y);
                 self.gestures.mark_fling_start(now);
                 if self.reader.scroll_mode {
                     self.reader.start_fling(-vy as f32); // strip velocity = −pointer velocity
@@ -2483,8 +2584,9 @@ impl State {
         };
         // `redraw` is ignored: the desktop event loop's redraw guard already buys a
         // frame for every input event.
-        let resp =
-            self.gestures.on_touch(&mut self.reader, &ctx, phase, id, x, y, Instant::now());
+        let resp = self
+            .gestures
+            .on_touch(&mut self.reader, &ctx, phase, id, x, y, Instant::now());
         for ev in resp.events {
             if let GestureEvent::Tap { x, y } = ev {
                 self.on_tap(x, y);
@@ -2620,7 +2722,11 @@ impl State {
 
         // LRU eviction: keep only the most-recently-seen covers resident.
         const THUMB_CAP: usize = 192;
-        let live = self.library.all_volumes().filter(|v| v.thumb.is_some()).count();
+        let live = self
+            .library
+            .all_volumes()
+            .filter(|v| v.thumb.is_some())
+            .count();
         if live > THUMB_CAP {
             let mut ages: Vec<(u64, usize, usize)> = Vec::new();
             for (si, s) in self.library.series.iter().enumerate() {
@@ -2697,7 +2803,11 @@ impl State {
                 if self.reader.start_index > 0 {
                     self.reader.start_index
                 } else {
-                    resume
+                    if self.settings.resume_start_at_first_page {
+                        0
+                    } else {
+                        resume
+                    }
                 }
             }
         };
@@ -2716,8 +2826,13 @@ impl State {
         pool.set_waker(self.reader.waker.clone());
         pool.set_upscaler(self.reader.upscaler.clone());
         pool.set_sr_master_budget((self.reader.sr_master_mb as usize) << 20);
+        pool.set_decode_options(self.reader.decode_options);
         self.reader.pool = Some(pool);
         self.reader.reset_volume_state();
+        self.reader.cache.clear();
+        self.reader.lq_cache.clear();
+        self.reader.failed.clear();
+        self.reader.last_drawn = None;
         self.info_for = None;
         self.reader.nav_times.clear();
         self.reader.rotation = 0; // each volume opens upright
@@ -2841,7 +2956,9 @@ impl State {
         // fires otherwise. `watch_deadline` mirrors this test for the frame scheduler —
         // keep the two in step.
         let ready = self.watch_dirty.is_some_and(|t| t.elapsed() >= WATCH_QUIET)
-            || self.watch_dirty_since.is_some_and(|t| t.elapsed() >= WATCH_MAX_WAIT);
+            || self
+                .watch_dirty_since
+                .is_some_and(|t| t.elapsed() >= WATCH_MAX_WAIT);
         if ready
             && !self.rescanning
             && self.watcher.is_some()
@@ -3028,6 +3145,11 @@ impl State {
     /// option (or a power re-check that found nothing new) costs nothing.
     fn apply_perf(&mut self) {
         let tier = self.effective_tier();
+        self.reader.set_decode_options(effective_decode_options(
+            self.settings.color_detection,
+            self.settings.perf,
+            self.on_battery,
+        ));
         if tier == self.applied_tier {
             return;
         }
@@ -3065,6 +3187,7 @@ impl State {
         // otherwise suppress the very prefetch that refills the new pool).
         pool.set_waker(self.reader.waker.clone());
         pool.set_upscaler(self.reader.upscaler.clone());
+        pool.set_decode_options(self.reader.decode_options);
         // Same pages, same upscaler: keep what the SR lane already upscaled (the
         // new reach prunes it on the next prefetch).
         if let Some(old) = &self.reader.pool {
@@ -3139,9 +3262,7 @@ impl State {
         // …unless a `[`/`]` was parked waiting for exactly that listing: replay it now
         // that the cache is warm. If the volume moved folders meanwhile this re-warms
         // and re-parks instead — still terminating, since each pass needs a fresh scan.
-        if sibs_landed
-            && let Some(d) = self.pending_sib_jump.take()
-        {
+        if sibs_landed && let Some(d) = self.pending_sib_jump.take() {
             self.jump_volume(d);
             changed = true;
         }
@@ -3190,23 +3311,10 @@ impl State {
             let mut rows = Vec::new();
             for (n, (index, block)) in blocks.into_iter().enumerate() {
                 if n > 0 {
-                    rows.push((String::new(), String::new())); // spread separator
+                    rows.push((String::new(), Some(String::new()))); // spread separator
                 }
                 rows.extend(block);
-                // LQ preview tier: fill progress + what's on screen for this page
-                // (HQ full-res, the soft LQ thumbnail, or neither yet). Cache reads,
-                // no I/O — which is why this row is added here and not off-thread.
-                let showing = if self.reader.cache.contains(index) {
-                    "HQ"
-                } else if self.reader.lq_cache.contains(index) {
-                    "LQ preview"
-                } else {
-                    "—"
-                };
-                rows.push((
-                    tr().info_lq_tier.to_string(),
-                    format!("{}/{} · {}", self.reader.lq_cache.len(), len, showing),
-                ));
+                rows.extend(self.page_info_live(index, len));
             }
             self.ui.info = rows;
             changed = true;
@@ -3387,7 +3495,11 @@ impl State {
     fn apply_view(&mut self, fit: FitMode, spread: bool, dir: Option<Direction>) {
         self.reader.scroll_mode = false;
         self.reader.fit = fit;
-        self.reader.layout = if spread { Layout::Spread } else { Layout::Single };
+        self.reader.layout = if spread {
+            Layout::Spread
+        } else {
+            Layout::Single
+        };
         if let Some(d) = dir {
             self.reader.direction = d;
         }
@@ -3418,6 +3530,80 @@ impl State {
         self.toast(view_label);
     }
 
+    /// Main-thread values sourced from current caches and view state. Cheap enough
+    /// to rebuild every frame while the info overlay is open.
+    fn page_info_live(&self, index: usize, len: usize) -> Vec<(String, Option<String>)> {
+        let t = tr();
+        // LQ preview tier: fill progress + what's on screen for this page (HQ
+        // full-res, the soft LQ thumbnail, or neither yet).
+        let showing = if self.reader.cache.contains(index) {
+            t.info_hq
+        } else if self.reader.lq_cache.contains(index) {
+            t.info_lq_preview
+        } else {
+            "—"
+        };
+
+        vec![
+            (
+                t.info_lq_tier.to_string(),
+                Some(format!(
+                    "{}/{} · {}",
+                    self.reader.lq_cache.len(),
+                    len,
+                    showing
+                )),
+            ),
+            (
+                t.info_detection.to_string(),
+                Some(self.reader.page_color_detection_label(index)),
+            ),
+        ]
+    }
+
+    /// Refresh decoded/live values without re-reading source bytes.
+    fn refresh_page_info_live(&mut self, visible: (usize, Option<usize>)) {
+        let t = tr();
+        let len = self.reader.source.as_ref().map_or(0, |src| src.len());
+        let pages = [Some(visible.0), visible.1];
+        let live: Vec<_> = pages
+            .into_iter()
+            .flatten()
+            .map(|index| {
+                (
+                    Some(format!(
+                        "{}/{} · {}",
+                        self.reader.lq_cache.len(),
+                        len,
+                        if self.reader.cache.contains(index) {
+                            t.info_hq
+                        } else if self.reader.lq_cache.contains(index) {
+                            t.info_lq_preview
+                        } else {
+                            "—"
+                        }
+                    )),
+                    Some(self.reader.page_color_detection_label(index)),
+                )
+            })
+            .collect();
+        let mut page = 0;
+        for (key, value) in &mut self.ui.info {
+            if key.is_empty() && value.as_deref() == Some("") {
+                page += 1;
+                continue;
+            }
+            let Some((tier, detection)) = live.get(page) else {
+                break;
+            };
+            if key == t.info_lq_tier {
+                value.clone_from(tier);
+            } else if key == t.info_detection {
+                value.clone_from(detection);
+            }
+        }
+    }
+
     /// The in-view anchor page if it is an animated (GIF/WebP) page with its texture
     /// decoded — the page the mini playback controls govern.
     fn anim_anchor(&self) -> Option<usize> {
@@ -3440,7 +3626,11 @@ impl State {
         };
         let frames = self.reader.cache.get(anchor).map_or(1, |t| t.frame_count());
         // GIF/WebP auto-play; `.ico` layers are stepped manually (no play/pause).
-        let is_anim = self.reader.cache.get(anchor).is_some_and(|t| t.is_animation());
+        let is_anim = self
+            .reader
+            .cache
+            .get(anchor)
+            .is_some_and(|t| t.is_animation());
         // Rebind (and reset) when the viewed page changes.
         if self.playback.page != Some(anchor) {
             self.playback.page = Some(anchor);
@@ -3484,7 +3674,10 @@ impl State {
     }
 
     fn playback_frame_count(&self) -> usize {
-        self.playback.page.and_then(|p| self.reader.cache.get(p)).map_or(1, |t| t.frame_count())
+        self.playback
+            .page
+            .and_then(|p| self.reader.cache.get(p))
+            .map_or(1, |t| t.frame_count())
     }
 
     /// Step the animation by `d` frames (pauses playback; wraps around).
@@ -3557,7 +3750,13 @@ impl State {
                 format!("[ {} / {} ] - yosh", anchor + 1, len),
             ),
         };
-        match self.ui.opened.as_ref().and_then(|p| p.file_name()).and_then(|n| n.to_str()) {
+        match self
+            .ui
+            .opened
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+        {
             Some(book) => format!("{book} > {file} {pos}"),
             None => format!("{file} {pos}"),
         }
@@ -3578,7 +3777,10 @@ impl State {
         if self.window.fullscreen().is_some() {
             0.0
         } else {
-            self.ui.bar_px.max(0.0).min(self.gpu.config.height as f32 * 0.5)
+            self.ui
+                .bar_px
+                .max(0.0)
+                .min(self.gpu.config.height as f32 * 0.5)
         }
     }
 
@@ -3723,8 +3925,10 @@ impl State {
         self.ui.stretch_on = !self.settings.no_stretch;
         self.ui.spine_shadow_on = self.settings.spine_shadow_enabled;
         self.ui.spine_shadow_strength = self.settings.spine_shadow_strength;
+        self.ui.spine_shadow_width = self.settings.spine_shadow_width;
         self.ui.scroll_speed = self.settings.scroll_speed;
         self.ui.resume_on_startup = self.settings.resume_on_startup;
+        self.ui.resume_start_at_first_page = self.settings.resume_start_at_first_page;
         // Current view state for the Settings panel's active-value highlighting.
         self.ui.scroll_on = self.reader.scroll_mode;
         self.ui.dir_rtl = self.reader.direction == Direction::Rtl;
@@ -3835,6 +4039,9 @@ impl State {
                 .unwrap_or_default(),
             _ => String::new(),
         };
+        self.ui.color_detection = self.settings.color_detection;
+        // Read-only hotkey display model for the Hotkeys page + F1 help overlay.
+        self.ui.hotkeys = self.settings.hotkeys.clone();
         // Lets the chrome tell "nothing open" (→ onboarding panel) apart from the
         // library grid; `ui.opened` is sticky once set, so it can't.
         self.ui.reader_open = self.reader.source.is_some();
@@ -3854,16 +4061,22 @@ impl State {
                     // else (size, modified, resolution, format, color) needs the
                     // page bytes, so `page_info` gathers it off-thread and
                     // `poll_background` swaps the full rows in when they land.
+                    let len = src.len();
                     let head = |i: usize| {
-                        vec![
-                            (tr().info_file.to_string(), src.name(i).to_string()),
-                            (tr().info_page.to_string(), format!("{} / {}", i + 1, src.len())),
-                        ]
+                        let mut rows = vec![
+                            (tr().info_file.to_string(), Some(src.name(i).to_string())),
+                            (
+                                tr().info_page.to_string(),
+                                Some(format!("{} / {}", i + 1, len)),
+                            ),
+                        ];
+                        rows.extend(self.page_info_live(i, len));
+                        rows
                     };
                     let mut rows = head(a);
                     // Both halves of a spread get described, separated by a blank row.
                     if let Some(b) = b {
-                        rows.push((String::new(), String::new()));
+                        rows.push((String::new(), Some(String::new())));
                         rows.extend(head(b));
                     }
                     self.ui.info = rows;
@@ -3890,6 +4103,7 @@ impl State {
             let (pvx, pvy) = self.reader.pan_velocity;
             (vy, self.reader.scroll_velocity.abs().max(pvx.hypot(pvy)))
         });
+        // Update the resize diagnostic before copying it into decoded/live rows.
         self.reader.update_resize_readout();
         self.ui.resize_path = self.reader.resize_path_label();
         self.ui.sr_available = self.reader.upscaler.is_some();
@@ -3899,6 +4113,11 @@ impl State {
         self.ui.profile_default = self.default_profile();
         self.ui.sr_state = self.reader.sr_view_state();
         self.ui.sr_model = self.reader.sr_model_label().unwrap_or_default();
+        // Decoded/live rows belong to each page block. Refresh their values without
+        // re-reading archive bytes every frame.
+        if self.ui.info_open && !self.library_view {
+            self.refresh_page_info_live(visible);
+        }
         // Drain transient messages the reader queued (boundary hit, zoom level)
         // into the shell's timed toast.
         let last_toast = self.reader.pending_toasts.pop();
@@ -3909,7 +4128,9 @@ impl State {
         // Persist the read position: the reader owns `index`, the shell owns the
         // volume key + settings. Cheap per-frame; flushed to disk on exit.
         if let Some(k) = &self.volume_key {
-            self.settings.last_pages.insert(k.clone(), self.reader.index);
+            self.settings
+                .last_pages
+                .insert(k.clone(), self.reader.index);
         }
         // Advance the read-tracking furthest-page mark for the library's read state.
         self.note_progress();
@@ -3927,12 +4148,12 @@ impl State {
         // while the cursor is inside the window.
         let win_w = self.reader.viewport.w.max(1) as f32;
         let edge = win_w * EDGE_FRAC;
-        let in_reader = self.reader.source.is_some() && !self.library_view && !self.reader.scroll_mode;
+        let in_reader =
+            self.reader.source.is_some() && !self.library_view && !self.reader.scroll_mode;
         let below_bar = (self.cursor_y as f32) >= reveal;
         let cx = self.cursor_x as f32;
         self.ui.hover_left = in_reader && self.cursor_in_window && below_bar && cx < edge;
-        self.ui.hover_right =
-            in_reader && self.cursor_in_window && below_bar && cx > win_w - edge;
+        self.ui.hover_right = in_reader && self.cursor_in_window && below_bar && cx > win_w - edge;
         // Bottom seekbar: hidden by default, revealed when the cursor nears the
         // bottom edge (a touch taller than the floating pill so a drag stays in
         // the reveal zone). Cleared here so it vanishes when no volume is open.
@@ -3943,8 +4164,11 @@ impl State {
             let in_cache = self.reader.cache.contains(anchor);
             // A page whose decode errored is in `failed`; treat it as not-loading so
             // we show a failure notice (file name + reason) instead of spinning.
-            let fail_err: Option<String> =
-                if in_cache { None } else { self.reader.failed.get(&anchor).cloned() };
+            let fail_err: Option<String> = if in_cache {
+                None
+            } else {
+                self.reader.failed.get(&anchor).cloned()
+            };
             let failed = fail_err.is_some();
             let loading = !in_cache && !failed;
             if in_cache {
@@ -4002,9 +4226,13 @@ impl State {
             self.ui.seek_rtl = self.reader.direction == Direction::Rtl;
             self.ui.seek_style = ui::SeekbarStyle::Bar;
             self.ui.seek_buffered.clear();
-            self.ui.seek_buffered.extend(self.reader.cache.buffered_indices());
+            self.ui
+                .seek_buffered
+                .extend(self.reader.cache.buffered_indices());
             self.ui.seek_lq_buffered.clear();
-            self.ui.seek_lq_buffered.extend(self.reader.lq_cache.buffered_indices());
+            self.ui
+                .seek_lq_buffered
+                .extend(self.reader.lq_cache.buffered_indices());
             // Window-relative, so measure against the *surface* height, not the
             // page viewport (which is inset by the top bar) — otherwise the reveal
             // zone would sit a bar's height too high.
@@ -4071,9 +4299,8 @@ impl State {
         #[cfg(feature = "flipbench")]
         fb.mark(crate::flipbench::Mark::AcquireStart);
         let frame = match self.gpu.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
-                t
-            }
+            wgpu::CurrentSurfaceTexture::Success(t)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 self.gpu.reconfigure();
                 // On-demand loop: this frame produced nothing — retry, don't stall.
@@ -4222,19 +4449,17 @@ impl State {
         }
         // Panel-only (no key): the reader takes the combined enabled × strength.
         if std::mem::take(&mut self.ui.req_spine_toggle) {
-            self.settings.spine_shadow_enabled = !self.settings.spine_shadow_enabled;
-            self.reader.spine_strength = effective_spine(&self.settings);
-            config::save(&self.settings);
-            self.toast(if self.settings.spine_shadow_enabled {
-                tr().toast_spine_on
-            } else {
-                tr().toast_spine_off
-            });
+            self.apply_action(Action::ToggleSpineShadow);
             ui_acted = true;
         }
         if let Some(v) = self.ui.req_spine_strength.take() {
             self.settings.spine_shadow_strength = v.clamp(0.0, 1.0);
             self.reader.spine_strength = effective_spine(&self.settings);
+            ui_acted = true;
+        }
+        if let Some(v) = self.ui.req_spine_width.take() {
+            self.settings.spine_shadow_width = v.clamp(0.25, 1.0);
+            self.reader.spine_width = self.settings.spine_shadow_width;
             ui_acted = true;
         }
         // Deferred config write: once per slider release, not once per drag frame.
@@ -4255,6 +4480,11 @@ impl State {
         }
         if std::mem::take(&mut self.ui.req_toggle_resume) {
             self.settings.resume_on_startup = !self.settings.resume_on_startup;
+            config::save(&self.settings);
+            ui_acted = true;
+        }
+        if std::mem::take(&mut self.ui.req_toggle_resume_start_at_first_page) {
+            self.settings.resume_start_at_first_page = !self.settings.resume_start_at_first_page;
             config::save(&self.settings);
             ui_acted = true;
         }
@@ -4299,6 +4529,56 @@ impl State {
             // Re-tiers the live reader in place (no reopen); a no-op if the pick
             // resolves to the tier already running.
             self.apply_perf();
+        }
+        if let Some(mode) = self.ui.req_set_color_detection.take() {
+            self.settings.color_detection = mode;
+            self.reader.set_decode_options(effective_decode_options(
+                mode,
+                self.settings.perf,
+                self.on_battery,
+            ));
+            self.info_for = None;
+            config::save(&self.settings);
+            ui_acted = true;
+        }
+        // Hotkeys-page edits: validate (reject duplicates), commit to Settings,
+        // persist, and report the outcome beside the changed row.
+        if let Some(req) = self.ui.hotkey_req.take() {
+            match req {
+                HotkeyRequest::Set {
+                    action,
+                    mode,
+                    binding,
+                } => {
+                    if let Some(conflict) = self.settings.hotkeys.conflict(action, binding) {
+                        self.ui.hotkeys_status =
+                            Some((tr().hotkeys.status_conflict)(conflict.label()));
+                    } else {
+                        match mode {
+                            CaptureMode::Add => self.settings.hotkeys.add(action, binding),
+                            CaptureMode::Replace => self.settings.hotkeys.replace(action, binding),
+                        }
+                        config::save(&self.settings);
+                        self.ui.hotkeys_status =
+                            Some((tr().hotkeys.status_set)(action.label(), &binding.label()));
+                    }
+                }
+                HotkeyRequest::Clear { action } => {
+                    self.settings.hotkeys.clear(action);
+                    config::save(&self.settings);
+                    self.ui.hotkeys_status = Some((tr().hotkeys.status_cleared)(action.label()));
+                }
+                HotkeyRequest::ResetOne { action } => {
+                    self.settings.hotkeys.reset_one(action);
+                    config::save(&self.settings);
+                    self.ui.hotkeys_status = Some((tr().hotkeys.status_reset)(action.label()));
+                }
+                HotkeyRequest::ResetAll => {
+                    self.settings.hotkeys.reset_all();
+                    config::save(&self.settings);
+                    self.ui.hotkeys_status = Some(tr().hotkeys.status_reset_all.to_string());
+                }
+            }
             ui_acted = true;
         }
         if let Some(on) = self.ui.req_set_upscale.take() {
@@ -4424,6 +4704,15 @@ impl State {
         // Seekbar jump: re-clamp against the live source, skip a redundant goto
         // (which would needlessly reset pan when landing on the current page).
         if let Some(page) = self.ui.seek_request.take()
+            && let Some(src) = &self.reader.source
+        {
+            let page = page.min(src.len().saturating_sub(1));
+            if page != self.reader.index {
+                self.reader.goto(page);
+                ui_acted = true;
+            }
+        }
+        if let Some(page) = self.ui.req_jump_page.take()
             && let Some(src) = &self.reader.source
         {
             let page = page.min(src.len().saturating_sub(1));
@@ -4590,18 +4879,20 @@ impl State {
             // mid-fade, freezing a half-faded ghost (decision must match draw).
             || self.reader.animation_drawn()   // a page-turn frame was drawn
             || drew_live_anim                  // a GIF/WebP is playing
-            || egui_animating                  // egui-driven animation (bar reveal, spinner, …)
+            || egui_animating
+        // egui-driven animation (bar reveal, spinner, …)
         {
             self.window.request_redraw();
         }
     }
 }
 
-
 #[cfg(test)]
 mod tests {
-    use super::{effective_tier, profile_key, DeviceTier};
+    use super::{DeviceTier, effective_decode_options, effective_tier, profile_key};
+    use crate::config::{ColorDetectionPref, PerfPref};
     use crate::profiles::ProfileId;
+    use yosh_engine::decode::ColorDetection;
 
     /// mpv-AnimeJaNai's profile keys: Shift+1..3 built-in, Ctrl+1..9 custom,
     /// either + 0 off; Shift+4..9 do nothing (and never the view presets).
@@ -4617,7 +4908,6 @@ mod tests {
         assert_eq!(profile_key(1, true), Some(Some(ProfileId::Custom(1))));
         assert_eq!(profile_key(9, true), Some(Some(ProfileId::Custom(9))));
     }
-    use crate::config::PerfPref;
     use yosh_engine::reader::Budget;
 
     /// The load-bearing property of the whole performance setting: the shipped
@@ -4652,6 +4942,40 @@ mod tests {
         }
     }
 
+    #[test]
+    fn ml_detection_pauses_for_battery_or_low_profile() {
+        assert_eq!(
+            effective_decode_options(ColorDetectionPref::Ml, PerfPref::Auto, true).color_detection,
+            ColorDetection::Traditional,
+        );
+        assert_eq!(
+            effective_decode_options(ColorDetectionPref::Ml, PerfPref::Low, false).color_detection,
+            ColorDetection::Traditional,
+        );
+        for perf in [PerfPref::Auto, PerfPref::Mid, PerfPref::High] {
+            assert_eq!(
+                effective_decode_options(ColorDetectionPref::Ml, perf, false).color_detection,
+                ColorDetection::Ml,
+                "{perf:?} on AC keeps ML enabled",
+            );
+        }
+        assert_eq!(
+            effective_decode_options(ColorDetectionPref::Ogsox, PerfPref::Low, false)
+                .color_detection,
+            ColorDetection::Traditional,
+            "OGSOX is throttled like OGSOV",
+        );
+        assert_eq!(
+            effective_decode_options(ColorDetectionPref::Ogsox, PerfPref::High, false)
+                .color_detection,
+            ColorDetection::Ogsox,
+        );
+        assert_eq!(
+            effective_decode_options(ColorDetectionPref::Off, PerfPref::Low, true).color_detection,
+            ColorDetection::Off,
+        );
+    }
+
     /// A mouse detent is a whole notch and steps the zoom ladder once; a precision
     /// touchpad's Ctrl+two-finger scroll arrives as a stream of fractional notches and
     /// must bank up to whole steps instead of stepping per event.
@@ -4674,12 +4998,19 @@ mod tests {
             total += s;
         }
         assert_eq!(total, 3, "10 x 0.3 notches = 3 whole steps");
-        assert!(bank > 0.0 && bank < 1.0, "leftover fraction is kept: {bank}");
+        assert!(
+            bank > 0.0 && bank < 1.0,
+            "leftover fraction is kept: {bank}"
+        );
 
         // Reversing drops the bank, so a part-notch one way can't be spent the other.
         let mut bank = 0.0;
         assert_eq!(bank_notches(&mut bank, 0.9), 0);
-        assert_eq!(bank_notches(&mut bank, -0.5), 0, "0.9 up must not complete a down step");
+        assert_eq!(
+            bank_notches(&mut bank, -0.5),
+            0,
+            "0.9 up must not complete a down step"
+        );
         assert_eq!(bank, -0.5);
     }
 }

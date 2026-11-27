@@ -490,6 +490,7 @@ pub static ZH_HANT: Strings = Strings {
             "旋轉 90°",
             "在檔案總管中顯示",
             "離開/關閉",
+            "開/關本書的 AI 超解析度",
         ],
         status_set: |action, binding| format!("{action} → {binding}"),
         status_conflict: |action| format!("與「{action}」衝突 — 請先移除或重新指派"),

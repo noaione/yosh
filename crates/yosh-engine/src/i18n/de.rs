@@ -519,6 +519,7 @@ pub static DE: Strings = Strings {
             "90° drehen",
             "Im Explorer anzeigen",
             "Beenden/Schließen",
+            "KI-Hochskalierung für dieses Buch an/aus",
         ],
         status_set: |action, binding| format!("{action} → {binding}"),
         status_conflict: |action| {

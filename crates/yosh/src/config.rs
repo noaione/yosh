@@ -103,6 +103,31 @@ pub enum UpscaleBackend {
     TensorRtRtx,
 }
 
+/// Color-stored page classification before HQ downscale.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum ColorDetectionPref {
+    Off,
+    #[default]
+    Traditional,
+    Ml,
+    Ogsox,
+}
+
+impl ColorDetectionPref {
+    pub fn decode_options(self) -> yosh_engine::decode::DecodeOptions {
+        use yosh_engine::decode::{ColorDetection, DecodeOptions};
+        DecodeOptions {
+            color_detection: match self {
+                Self::Off => ColorDetection::Off,
+                Self::Traditional => ColorDetection::Traditional,
+                Self::Ml => ColorDetection::Ml,
+                Self::Ogsox => ColorDetection::Ogsox,
+            },
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct Settings {
@@ -114,6 +139,8 @@ pub struct Settings {
     pub scroll: bool,
     /// Downscale pages on the GPU instead of on the CPU.
     pub gpu: bool,
+    /// Color-page detection used by HQ CPU downscale.
+    pub color_detection: ColorDetectionPref,
     /// Last library root folder (browse grid).
     pub library_root: Option<String>,
     /// Most-recently-read volume paths, newest first, deduped, capped at
@@ -124,6 +151,8 @@ pub struct Settings {
     /// Resume the most recent volume on a no-arg launch (default on). Toggled from
     /// the top bar.
     pub resume_on_startup: bool,
+    /// Do not use last page index for resuming; start at first page
+    pub resume_start_at_first_page: bool,
     /// Volume path (folder or archive) → last-read page index.
     pub last_pages: HashMap<String, usize>,
     /// Volume path → read-tracking pair `(furthest_page_count, total_pages)`, where
@@ -158,6 +187,8 @@ pub struct Settings {
     pub spine_shadow_enabled: bool,
     /// Peak darkening at the seam, 0..1.
     pub spine_shadow_strength: f32,
+    /// Spine-shadow width relative to historical width, 25..100%.
+    pub spine_shadow_width: f32,
     /// Mouse-wheel scrolling speed in continuous-scroll mode: a multiplier on the
     /// stock 110 px per wheel line, so `1.0` is the historical feel (issue #9).
     /// Scales the **wheel only** — a finger drag is direct manipulation and stays
@@ -200,6 +231,9 @@ pub struct Settings {
     pub language: Option<String>,
     /// Last window geometry (size/position/maximized). None until first saved.
     pub window: Option<WindowState>,
+    /// Customizable keyboard shortcuts. Missing in an old `state.json` → the
+    /// historical defaults via `HotkeyMap::default()`.
+    pub hotkeys: crate::hotkeys::HotkeyMap,
 }
 
 impl Default for Settings {
@@ -210,9 +244,11 @@ impl Default for Settings {
             layout_spread: false,
             scroll: false,
             gpu: false,
+            color_detection: ColorDetectionPref::Traditional,
             library_root: None,
             recents: Vec::new(),
             resume_on_startup: true,
+            resume_start_at_first_page: false,
             last_pages: HashMap::new(),
             progress: HashMap::new(),
             collapsed: HashSet::new(),
@@ -223,6 +259,7 @@ impl Default for Settings {
             no_stretch: false,              // stretch-to-fit, as yosh has always done
             spine_shadow_enabled: false,
             spine_shadow_strength: 0.55,
+            spine_shadow_width: 1.0,
             scroll_speed: 1.0, // the stock 110 px per wheel line
             // Dark by default on desktop (a backlit monitor); intentionally unlike the
             // Android shell, which defaults to System so e-ink panels get Light.
@@ -239,6 +276,7 @@ impl Default for Settings {
             addon_store_move_pending: None,
             language: None,
             window: None,
+            hotkeys: crate::hotkeys::HotkeyMap::default(),
         }
     }
 }
@@ -365,6 +403,17 @@ mod tests {
         assert_eq!(s.perf, PerfPref::Auto, "missing perf defaults to Auto");
         assert!(!s.spine_shadow_enabled, "missing spine shadow defaults to off");
         assert_eq!(s.spine_shadow_strength, 0.55);
+        assert_eq!(s.spine_shadow_width, 1.0);
+        // Missing `hotkeys` loads the historical default map (Space → Forward).
+        assert_eq!(
+            s.hotkeys.resolve(
+                winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::Space),
+                &winit::keyboard::Key::Unidentified(winit::keyboard::NativeKey::Unidentified),
+                winit::keyboard::ModifiersState::default(),
+            ),
+            Some(crate::hotkeys::Action::Forward),
+            "missing hotkeys defaults to the historical map"
+        );
         assert_eq!(s.scroll_speed, 1.0, "missing scroll speed keeps the stock wheel feel");
         assert!(!s.no_stretch, "missing no-stretch defaults to off (stretch to fit)");
         // The keys that *were* present survive, so this isn't a silent reset.

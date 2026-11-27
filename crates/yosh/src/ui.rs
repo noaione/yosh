@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use yosh_engine::reader::SrViewState;
 use yosh_engine::i18n::tr;
 
-use crate::library::{series_status, vol_state, LibCtx, Library, VolState};
+use crate::library::{LibCtx, Library, VolState, series_status, vol_state};
 
 /// The Settings panel's add-on install row.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -69,15 +69,18 @@ pub struct UiState {
     /// since stretching is what yosh has always done. Set each frame by the app.
     pub stretch_on: bool,
     /// Spine-shadow (two-page gutter shading) state, set each frame for the
-    /// Settings panel's toggle + strength slider.
+    /// Settings panel's toggle, strength slider, and width slider.
     pub spine_shadow_on: bool,
     pub spine_shadow_strength: f32,
+    pub spine_shadow_width: f32,
     /// Mouse-wheel scrolling speed (scroll mode) as a multiplier on the stock rate,
     /// set each frame for the Settings panel's slider.
     pub scroll_speed: f32,
     /// Whether resume-last-book-on-startup is on. Set each frame; drives the
     /// Settings panel's Resume toggle.
     pub resume_on_startup: bool,
+    /// Whether resume-on-startup should start at the first page, rather than the last.
+    pub resume_start_at_first_page: bool,
     // Current view state, set by the app each frame so the Settings panel can
     // highlight the active value in each control group.
     pub scroll_on: bool,
@@ -133,6 +136,7 @@ pub struct UiState {
     pub sr_state: Option<yosh_engine::reader::SrViewState>,
     /// The language picker's selection: `None` = follow the OS. Set each frame.
     pub lang_pref: Option<yosh_engine::i18n::Lang>,
+    pub color_detection: crate::config::ColorDetectionPref,
     /// Whether a volume is currently loaded. Distinguishes the onboarding panel
     /// (nothing open) from the library grid; set by the app each frame.
     pub reader_open: bool,
@@ -147,11 +151,11 @@ pub struct UiState {
     pub req_toggle_transition: bool,
     /// "Stretch small pages" row click (key `Z` does the same thing).
     pub req_toggle_stretch: bool,
-    /// Spine-shadow toggle click / new strength from the panel's slider. Strength
-    /// applies live every change; the save is requested separately (drag end) so a
-    /// drag doesn't rewrite the config file once per frame.
+    /// Spine-shadow toggle click / new strength or width from panel sliders.
+    /// Values apply live; save waits for drag end so config isn't rewritten per frame.
     pub req_spine_toggle: bool,
     pub req_spine_strength: Option<f32>,
+    pub req_spine_width: Option<f32>,
     pub req_spine_save: bool,
     /// New mouse-wheel scrolling speed from the panel's slider, on the same
     /// apply-live / save-on-release split as the spine strength above.
@@ -159,8 +163,23 @@ pub struct UiState {
     pub req_scroll_speed_save: bool,
     pub req_toggle_resume: bool,
     pub req_toggle_library: bool,
+    pub req_toggle_resume_start_at_first_page: bool,
     /// Whether the Settings panel window is open (toggled by the top-bar gear).
     pub settings_open: bool,
+    // Hotkeys page state. `hotkeys` is the read-only display model the app
+    // clones from Settings each frame; the `hotkey_req` field is drained by the
+    // app after the egui frame (validated, committed, persisted).
+    pub hotkeys: crate::hotkeys::HotkeyMap,
+    /// Whether the `⌨ Hotkeys` window is open.
+    pub hotkeys_open: bool,
+    /// Search/filter text for the Hotkeys page.
+    pub hotkeys_filter: String,
+    /// Active capture prompt: `(action, mode)` while waiting for a key press.
+    pub hotkeys_capture: Option<(crate::hotkeys::Action, crate::hotkeys::CaptureMode)>,
+    /// Status/error text beside the changed row (conflict, saved, reset…).
+    pub hotkeys_status: Option<String>,
+    /// A typed hotkey edit request, drained by the app after the frame.
+    pub hotkey_req: Option<crate::hotkeys::HotkeyRequest>,
     // Settings-panel requests, drained by the app after the frame.
     pub req_toggle_scroll: bool,
     pub req_toggle_pairing: bool,
@@ -204,6 +223,8 @@ pub struct UiState {
     pub profile_editor: Option<crate::profile_editor::Editor>,
     /// Language picked in the panel (`Some(None)` = back to following the OS).
     pub req_set_lang: Option<Option<yosh_engine::i18n::Lang>>,
+    /// Direct color-detection selection from the panel.
+    pub req_set_color_detection: Option<crate::config::ColorDetectionPref>,
     /// Rescan the current library root (toolbar ⟳). Drained by the app.
     pub rescan: bool,
     /// Series whose section the user clicked to expand/collapse this frame
@@ -227,7 +248,7 @@ pub struct UiState {
     /// Tab info overlay: whether it's shown, and its (label, value) lines (built
     /// by the app for the current page).
     pub info_open: bool,
-    pub info: Vec<(String, String)>,
+    pub info: Vec<(String, Option<String>)>,
     /// Current zoom percent (native-relative), appended live to the info overlay
     /// (refreshed every frame so it tracks zooming without rebuilding page info).
     pub zoom_pct: f32,
@@ -260,6 +281,12 @@ pub struct UiState {
     pub updating: bool,
     pub update_failed: bool,
     pub req_update: bool,
+    /// Manual page jump request, 0-based.
+    pub req_jump_page: Option<usize>,
+    /// Open the manual page-jump dialog.
+    pub jump_open: bool,
+    /// Text buffer for the manual page-jump dialog.
+    pub jump_text: String,
 
     /// Seekbar (bottom progress scrubber). Display fields set by the app each
     /// frame; `seek_request` is the page the user clicked/dragged to, drained
@@ -358,7 +385,10 @@ fn nav_arrow(ctx: &egui::Context, id: &str, align: egui::Align2, offset: egui::V
             let stroke = egui::Stroke::new(5.0_f32, egui::Color32::from_white_alpha(205));
             let (dx, dy) = (10.0, 18.0);
             let (tip, back) = if left { (-dx, dx) } else { (dx, -dx) };
-            p.line_segment([c + egui::vec2(back, -dy), c + egui::vec2(tip, 0.0)], stroke);
+            p.line_segment(
+                [c + egui::vec2(back, -dy), c + egui::vec2(tip, 0.0)],
+                stroke,
+            );
             p.line_segment([c + egui::vec2(tip, 0.0), c + egui::vec2(back, dy)], stroke);
         });
 }
@@ -418,8 +448,10 @@ fn seekbar_bar(ctx: &egui::Context, st: &mut UiState) {
                 .show(ui, |ui| {
                     // A tall hit-rect: the whole bar is clickable/draggable, so
                     // height is the vertical click target — keep it generous.
-                    let (rect, resp) = ui
-                        .allocate_exact_size(egui::vec2(bar_w, 30.0), egui::Sense::click_and_drag());
+                    let (rect, resp) = ui.allocate_exact_size(
+                        egui::vec2(bar_w, 30.0),
+                        egui::Sense::click_and_drag(),
+                    );
 
                     let r = 11.0_f32; // handle radius
                     let x0 = rect.left() + r; // handle-center span, inset by the radius
@@ -428,7 +460,13 @@ fn seekbar_bar(ctx: &egui::Context, st: &mut UiState) {
                     let cy = rect.center().y;
 
                     // Direction-aware mapping between a page fraction and an x.
-                    let x_of = |frac: f32| if rtl { x1 - frac * span } else { x0 + frac * span };
+                    let x_of = |frac: f32| {
+                        if rtl {
+                            x1 - frac * span
+                        } else {
+                            x0 + frac * span
+                        }
+                    };
                     let page_at = |px: f32| {
                         let t = ((px - x0) / span).clamp(0.0, 1.0); // LTR fraction
                         let frac = if rtl { 1.0 - t } else { t };
@@ -551,7 +589,8 @@ fn anim_panel(ctx: &egui::Context, st: &mut UiState) {
                 .corner_radius(egui::CornerRadius::same(9))
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.visuals_mut().override_text_color = Some(egui::Color32::from_white_alpha(235));
+                    ui.visuals_mut().override_text_color =
+                        Some(egui::Color32::from_white_alpha(235));
                     ui.horizontal(|ui| {
                         // Play/pause — only for an actual animation (GIF/WebP).
                         // `.ico` layers are static, so the button is omitted and the
@@ -595,7 +634,14 @@ fn anim_panel(ctx: &egui::Context, st: &mut UiState) {
                                     ));
                                 }
                             }
-                            if btn.on_hover_text(if st.anim_playing { tr().pause } else { tr().play }).clicked() {
+                            if btn
+                                .on_hover_text(if st.anim_playing {
+                                    tr().pause
+                                } else {
+                                    tr().play
+                                })
+                                .clicked()
+                            {
                                 st.anim_req_toggle_play = true;
                             }
                         }
@@ -612,8 +658,10 @@ fn anim_panel(ctx: &egui::Context, st: &mut UiState) {
                         }
 
                         // Click/drag the progress track to seek to a frame.
-                        let (rect, resp) = ui
-                            .allocate_exact_size(egui::vec2(96.0, 14.0), egui::Sense::click_and_drag());
+                        let (rect, resp) = ui.allocate_exact_size(
+                            egui::vec2(96.0, 14.0),
+                            egui::Sense::click_and_drag(),
+                        );
                         let x0 = rect.left() + 3.0;
                         let x1 = rect.right() - 3.0;
                         let span = (x1 - x0).max(1.0);
@@ -663,7 +711,9 @@ pub fn chrome(
     let bar = egui::Panel::top("top_bar").show_collapsible(root, &mut show_bar, |ui| {
         ui.horizontal(|ui| {
             if ui.button(tr().open_folder).clicked()
-                && let Some(p) = rfd::FileDialog::new().set_title(tr().dlg_open_folder).pick_folder()
+                && let Some(p) = rfd::FileDialog::new()
+                    .set_title(tr().dlg_open_folder)
+                    .pick_folder()
             {
                 st.pending_open = Some(p);
             }
@@ -709,6 +759,13 @@ pub fn chrome(
                 .clicked()
             {
                 st.settings_open = !st.settings_open;
+            }
+            if ui
+                .button(tr().hotkeys.title)
+                .on_hover_text(tr().hotkeys.button_hint)
+                .clicked()
+            {
+                st.hotkeys_open = !st.hotkeys_open;
             }
             if ui.button(tr().help).clicked() {
                 st.help_open = !st.help_open;
@@ -756,7 +813,11 @@ pub fn chrome(
                             // wide) so a long name can't push the other header
                             // buttons off-screen.
                             let clip = yosh_engine::i18n::truncate_cols(name, 24);
-                            format!("{}  {}", egui_phosphor::fill::BOOK_OPEN, (tr().resume_book)(&clip))
+                            format!(
+                                "{}  {}",
+                                egui_phosphor::fill::BOOK_OPEN,
+                                (tr().resume_book)(&clip)
+                            )
                         }
                         None => format!("{}  {}", egui_phosphor::fill::BOOK_OPEN, tr().resume),
                     };
@@ -767,6 +828,19 @@ pub fn chrome(
             } else {
                 if !st.status.is_empty() {
                     ui.label(&st.status);
+                    ui.separator();
+                }
+                if st.reader_open && st.seek_total > 0 {
+                    let mut page = st.seek_index.saturating_add(1).min(st.seek_total);
+                    let resp = ui.add(
+                        egui::DragValue::new(&mut page)
+                            .range(1..=st.seek_total)
+                            .speed(1.0)
+                            .prefix("Page "),
+                    );
+                    if resp.changed() {
+                        st.req_jump_page = Some(page.saturating_sub(1));
+                    }
                     ui.separator();
                 }
                 match &st.opened {
@@ -791,38 +865,67 @@ pub fn chrome(
 
     if st.help_open {
         let t = tr();
+        // Help is a reference sheet. Keep it scrollable and bounded so the
+        // customized binding list stays usable on short screens.
+        let screen = ctx.content_rect();
+        let max_h = screen.height() - 48.0;
+        let default_h = max_h.min(640.0);
+        let max_w = screen.width();
+        let default_w = max_w.min(480.0);
         // Fixed id: egui keys a window by its title, which changes with the language.
         egui::Window::new(t.help_title)
             .id(egui::Id::new("help_window"))
             .collapsible(false)
-            .resizable(false)
+            .resizable(true)
+            .default_size(egui::vec2(default_w, default_h))
+            .max_size(egui::vec2(max_w, max_h))
             .open(&mut st.help_open)
             .show(ctx, |ui| {
-                ui.label(
-                    egui::RichText::new(concat!("yosh ", env!("CARGO_PKG_VERSION")))
-                        .color(egui::Color32::from_gray(140)),
-                );
-                for (i, sec) in t.help_sections.iter().enumerate() {
-                    if i > 0 {
-                        ui.separator();
-                    }
-                    ui.heading(sec.title);
-                    egui::Grid::new(("help_grid", i)).num_columns(2).spacing([18.0, 4.0]).show(
-                        ui,
-                        |ui| {
-                            for (keys, what) in sec.rows {
-                                ui.label(egui::RichText::new(*keys).strong());
-                                ui.label(*what);
-                                ui.end_row();
+                // Help is read-only reference text; dragging it must not leave a
+                // persistent text-selection highlight behind.
+                ui.style_mut().interaction.selectable_labels = false;
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(concat!("yosh ", env!("CARGO_PKG_VERSION")))
+                                .color(egui::Color32::from_gray(140)),
+                        );
+                        // Keyboard lines derive from the live HotkeyMap, so the
+                        // help always matches the user's (possibly customized)
+                        // bindings.
+                        for category in crate::hotkeys::Category::ALL {
+                            ui.heading(category.label());
+                            for action in category.actions() {
+                                let bindings = st.hotkeys.bindings_for(*action);
+                                let keys = if bindings.is_empty() {
+                                    "—".to_string()
+                                } else {
+                                    bindings
+                                        .iter()
+                                        .map(|b| b.label())
+                                        .collect::<Vec<_>>()
+                                        .join(" / ")
+                                };
+                                ui.label(format!("{keys}   {}", action.label()));
                             }
-                        },
-                    );
-                }
+                            ui.separator();
+                        }
+                        ui.heading(t.hotkeys.mouse_touch);
+                        ui.label(t.hotkeys.click_edges);
+                        ui.label(t.hotkeys.double_click);
+                        ui.label(t.hotkeys.drag_zoom);
+                        ui.label(t.hotkeys.drop_files);
+                        ui.separator();
+                        ui.label(egui::RichText::new(t.hotkeys.help_footer).weak().small());
+                    });
             });
     }
 
     settings_window(ctx, st);
     crate::profile_editor::show(ctx, st);
+    hotkeys_window(ctx, st);
+    page_jump_window(ctx, st);
 
     if st.info_open && !library_view && !st.info.is_empty() {
         // Sit just under the bar, whatever height it actually is (it was a
@@ -842,28 +945,32 @@ pub fn chrome(
                             .num_columns(2)
                             .spacing([14.0, 3.0])
                             .show(ui, |ui| {
-                                for (k, v) in &st.info {
-                                    // An empty pair separates the two halves of a
-                                    // spread — draw a rule rather than a blank row.
-                                    if k.is_empty() && v.is_empty() {
-                                        ui.separator();
-                                        ui.separator();
+                                for (k, v_opt) in &st.info {
+                                    if let Some(v) = v_opt {
+                                        // An empty pair separates the two halves of a
+                                        // spread — draw a rule rather than a blank row.
+                                        if k.is_empty() && v.is_empty() {
+                                            ui.separator();
+                                            ui.separator();
+                                            ui.end_row();
+                                            continue;
+                                        }
+                                        ui.label(
+                                            egui::RichText::new(k)
+                                                .color(egui::Color32::from_gray(150)),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(v)
+                                                .color(egui::Color32::WHITE)
+                                                .monospace(),
+                                        );
                                         ui.end_row();
-                                        continue;
                                     }
-                                    ui.label(
-                                        egui::RichText::new(k).color(egui::Color32::from_gray(150)),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(v)
-                                            .color(egui::Color32::WHITE)
-                                            .monospace(),
-                                    );
-                                    ui.end_row();
                                 }
                                 // Live view state (refreshed every frame, not cached with the page).
                                 ui.label(
-                                    egui::RichText::new(tr().info_zoom).color(egui::Color32::from_gray(150)),
+                                    egui::RichText::new(tr().info_zoom)
+                                        .color(egui::Color32::from_gray(150)),
                                 );
                                 ui.label(
                                     egui::RichText::new(format!("{:.2}%", st.zoom_pct))
@@ -877,11 +984,9 @@ pub fn chrome(
                                             .color(egui::Color32::from_gray(150)),
                                     );
                                     ui.label(
-                                        egui::RichText::new(format!(
-                                            "release {vy:.0} px/s · glide {glide:.0} px/s"
-                                        ))
-                                        .color(egui::Color32::WHITE)
-                                        .monospace(),
+                                        egui::RichText::new((tr().info_fling)(vy, glide))
+                                            .color(egui::Color32::WHITE)
+                                            .monospace(),
                                     );
                                     ui.end_row();
                                 }
@@ -1016,7 +1121,10 @@ pub fn chrome(
         let extra = msg.matches('\n').count() as f32;
         let row_h = ctx.fonts_mut(|f| f.row_height(&egui::FontId::proportional(15.0)));
         egui::Area::new(egui::Id::new("toast"))
-            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -96.0 + extra * row_h))
+            .anchor(
+                egui::Align2::CENTER_BOTTOM,
+                egui::vec2(0.0, -96.0 + extra * row_h),
+            )
             .order(egui::Order::Foreground)
             .interactable(false)
             .show(ctx, |ui| {
@@ -1031,7 +1139,9 @@ pub fn chrome(
                         // stays put across zoom levels.
                         ui.add(
                             egui::Label::new(
-                                egui::RichText::new(msg).color(egui::Color32::WHITE).size(15.0),
+                                egui::RichText::new(msg)
+                                    .color(egui::Color32::WHITE)
+                                    .size(15.0),
                             )
                             .wrap_mode(egui::TextWrapMode::Extend)
                             .halign(egui::Align::Center),
@@ -1042,10 +1152,22 @@ pub fn chrome(
 
     // Page-flip affordance: a chevron at whichever edge the cursor hovers.
     if st.hover_left {
-        nav_arrow(ctx, "nav_arrow_left", egui::Align2::LEFT_CENTER, egui::vec2(20.0, 0.0), true);
+        nav_arrow(
+            ctx,
+            "nav_arrow_left",
+            egui::Align2::LEFT_CENTER,
+            egui::vec2(20.0, 0.0),
+            true,
+        );
     }
     if st.hover_right {
-        nav_arrow(ctx, "nav_arrow_right", egui::Align2::RIGHT_CENTER, egui::vec2(-20.0, 0.0), false);
+        nav_arrow(
+            ctx,
+            "nav_arrow_right",
+            egui::Align2::RIGHT_CENTER,
+            egui::vec2(-20.0, 0.0),
+            false,
+        );
     }
 
     if st.seek_show {
@@ -1063,6 +1185,40 @@ pub fn chrome(
             library_sections(ui, st, lib, libctx);
         });
     }
+}
+
+fn page_jump_window(ctx: &egui::Context, st: &mut UiState) {
+    if !st.jump_open || st.seek_total == 0 {
+        return;
+    }
+    let mut open = true;
+    let mut submit = false;
+    egui::Window::new("Jump to page")
+        .collapsible(false)
+        .resizable(false)
+        .open(&mut open)
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Page");
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut st.jump_text)
+                        .desired_width(72.0)
+                        .hint_text("1"),
+                );
+                resp.request_focus();
+                ui.label(format!("/ {}", st.seek_total));
+                if ui.button("Go").clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    submit = true;
+                }
+            });
+        });
+
+    if submit && let Ok(page) = st.jump_text.trim().parse::<usize>() {
+        let page = page.clamp(1, st.seek_total);
+        st.req_jump_page = Some(page - 1);
+        open = false;
+    }
+    st.jump_open = open;
 }
 
 /// The Settings panel (top-bar ⚙ button): a full mirror of the Android view-options
@@ -1084,6 +1240,10 @@ fn settings_window(ctx: &egui::Context, st: &mut UiState) {
         .resizable(false)
         .open(&mut open)
         .show(ctx, |ui| {
+            // Settings is a control surface, not copyable document text. Leaving
+            // label selection on here lets a drag keep a text-selection highlight
+            // alive across the panel; option buttons still show their active value.
+            ui.style_mut().interaction.selectable_labels = false;
             ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
 
             ui.label(egui::RichText::new(t.reading_mode).strong());
@@ -1113,11 +1273,7 @@ fn settings_window(ctx: &egui::Context, st: &mut UiState) {
             if r.drag_stopped() {
                 st.req_scroll_speed_save = true;
             }
-            ui.label(
-                egui::RichText::new(t.scroll_speed_hint)
-                    .weak()
-                    .small(),
-            );
+            ui.label(egui::RichText::new(t.scroll_speed_hint).weak().small());
 
             ui.label(egui::RichText::new(t.reading_direction).strong());
             ui.horizontal(|ui| {
@@ -1134,7 +1290,8 @@ fn settings_window(ctx: &egui::Context, st: &mut UiState) {
                 if ui.selectable_label(!st.layout_spread, t.single).clicked() && st.layout_spread {
                     st.req_toggle_layout = true;
                 }
-                if ui.selectable_label(st.layout_spread, t.two_page).clicked() && !st.layout_spread {
+                if ui.selectable_label(st.layout_spread, t.two_page).clicked() && !st.layout_spread
+                {
                     st.req_toggle_layout = true;
                 }
             });
@@ -1150,7 +1307,10 @@ fn settings_window(ctx: &egui::Context, st: &mut UiState) {
 
             ui.label(egui::RichText::new(t.fit).strong());
             ui.horizontal(|ui| {
-                for (i, text) in [t.fit_window_opt, t.fit_width_opt, t.fit_height_opt, "1:1"].iter().enumerate() {
+                for (i, text) in [t.fit_window_opt, t.fit_width_opt, t.fit_height_opt, "1:1"]
+                    .iter()
+                    .enumerate()
+                {
                     if ui.selectable_label(st.fit_mode == i as u8, *text).clicked() {
                         st.req_set_fit = Some(i as u8);
                     }
@@ -1168,17 +1328,10 @@ fn settings_window(ctx: &egui::Context, st: &mut UiState) {
                     st.req_toggle_stretch = true;
                 }
             });
-            ui.label(
-                egui::RichText::new(t.stretch_hint_key)
-                    .weak()
-                    .small(),
-            );
+            ui.label(egui::RichText::new(t.stretch_hint_key).weak().small());
 
             ui.label(egui::RichText::new(t.rotation).strong());
-            if ui
-                .button((t.rotate_now)(st.rotation as u32 * 90))
-                .clicked()
-            {
+            if ui.button((t.rotate_now)(st.rotation as u32 * 90)).clicked() {
                 st.req_rotate = true;
             }
 
@@ -1203,11 +1356,7 @@ fn settings_window(ctx: &egui::Context, st: &mut UiState) {
                     st.req_spine_toggle = true;
                 }
             });
-            ui.label(
-                egui::RichText::new(t.spine_hint)
-                    .weak()
-                    .small(),
-            );
+            ui.label(egui::RichText::new(t.spine_hint).weak().small());
             // The slider edits a local copy; only a real change raises the request
             // (the app owns the setting and drains it after the frame). The value
             // applies live per change, but the config write waits for the drag to
@@ -1229,15 +1378,57 @@ fn settings_window(ctx: &egui::Context, st: &mut UiState) {
                 st.req_spine_save = true;
             }
 
+            let mut width = st.spine_shadow_width;
+            let r = ui.add_enabled(
+                st.spine_shadow_on,
+                egui::Slider::new(&mut width, 0.25..=1.0)
+                    .step_by(0.05)
+                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                    .text(t.spine_shadow_width),
+            );
+            if r.changed() {
+                st.req_spine_width = Some(width);
+                if !r.dragged() {
+                    st.req_spine_save = true;
+                }
+            }
+            if r.drag_stopped() {
+                st.req_spine_save = true;
+            }
+
             ui.label(egui::RichText::new(t.resume_on_startup).strong());
             ui.horizontal(|ui| {
-                if ui.selectable_label(st.resume_on_startup, t.on).clicked() && !st.resume_on_startup {
+                if ui.selectable_label(st.resume_on_startup, t.on).clicked()
+                    && !st.resume_on_startup
+                {
                     st.req_toggle_resume = true;
                 }
-                if ui.selectable_label(!st.resume_on_startup, t.off).clicked() && st.resume_on_startup {
+                if ui.selectable_label(!st.resume_on_startup, t.off).clicked()
+                    && st.resume_on_startup
+                {
                     st.req_toggle_resume = true;
                 }
             });
+
+            if st.resume_on_startup {
+                ui.label(egui::RichText::new(t.resume_start_at_first_page).strong());
+                ui.horizontal(|ui| {
+                    if ui
+                        .selectable_label(st.resume_start_at_first_page, t.on)
+                        .clicked()
+                        && !st.resume_start_at_first_page
+                    {
+                        st.req_toggle_resume_start_at_first_page = true;
+                    }
+                    if ui
+                        .selectable_label(!st.resume_start_at_first_page, t.off)
+                        .clicked()
+                        && st.resume_start_at_first_page
+                    {
+                        st.req_toggle_resume_start_at_first_page = true;
+                    }
+                });
+            }
 
             // A dropdown, not a row of buttons: the list only grows. Each language is
             // listed in its own script, so it's findable whatever the UI is showing.
@@ -1246,11 +1437,17 @@ fn settings_window(ctx: &egui::Context, st: &mut UiState) {
                 .selected_text(yosh_engine::i18n::lang_pref_label(st.lang_pref))
                 .width(200.0)
                 .show_ui(ui, |ui| {
-                    if ui.selectable_label(st.lang_pref.is_none(), t.lang_system).clicked() {
+                    if ui
+                        .selectable_label(st.lang_pref.is_none(), t.lang_system)
+                        .clicked()
+                    {
                         st.req_set_lang = Some(None);
                     }
                     for l in yosh_engine::i18n::Lang::ALL {
-                        if ui.selectable_label(st.lang_pref == Some(l), l.native_name()).clicked() {
+                        if ui
+                            .selectable_label(st.lang_pref == Some(l), l.native_name())
+                            .clicked()
+                        {
                             st.req_set_lang = Some(Some(l));
                         }
                     }
@@ -1289,6 +1486,51 @@ fn settings_window(ctx: &egui::Context, st: &mut UiState) {
             // the only one in the panel whose effect is invisible.
             if st.perf == crate::config::PerfPref::Auto && !st.perf_auto.is_empty() {
                 ui.label(egui::RichText::new(&st.perf_auto).weak().small());
+            }
+
+            ui.label(egui::RichText::new(t.color_page_detection).strong());
+            ui.horizontal(|ui| {
+                for (mode, text) in [
+                    (crate::config::ColorDetectionPref::Off, t.off),
+                    (
+                        crate::config::ColorDetectionPref::Traditional,
+                        t.color_detection_traditional,
+                    ),
+                    (crate::config::ColorDetectionPref::Ml, t.color_detection_ml),
+                    (
+                        crate::config::ColorDetectionPref::Ogsox,
+                        t.color_detection_ogsox,
+                    ),
+                ] {
+                    let enabled = match mode {
+                        crate::config::ColorDetectionPref::Ml => {
+                            yosh_engine::decode::ml_color_detection_available()
+                        }
+                        crate::config::ColorDetectionPref::Ogsox => {
+                            yosh_engine::decode::ogsox_color_detection_available()
+                        }
+                        _ => true,
+                    };
+                    let response = ui.add_enabled(
+                        enabled,
+                        egui::Button::selectable(st.color_detection == mode, text),
+                    );
+                    if response.clicked() {
+                        st.req_set_color_detection = Some(mode);
+                    }
+                    if !enabled {
+                        response.on_hover_text(t.color_detection_weights_missing);
+                    }
+                }
+            });
+
+            ui.separator();
+            if ui
+                .button(tr().hotkeys.configure_button)
+                .on_hover_text(tr().hotkeys.configure_hint)
+                .clicked()
+            {
+                st.hotkeys_open = true;
             }
 
             // AI upscaling — an optional add-on, off by default. The status line
@@ -1607,6 +1849,186 @@ fn sr_chip(ui: &mut egui::Ui, st: &mut UiState) {
     });
 }
 
+/// The `⌨ Hotkeys` page: searchable, grouped rows of every keyboard-driven
+/// action with its current bindings and Add / Replace / Clear / Reset controls.
+/// Clicking Add or Replace arms a capture prompt (`Press key…`, cancelled with
+/// the Cancel button — not Esc, so Esc itself can be bound); the captured key
+/// is validated in `app.rs::handle_hotkey_capture` and applied as a typed
+/// `HotkeyRequest` after the frame. Duplicate bindings are rejected with a
+/// conflict message and leave the map unchanged.
+fn hotkeys_window(ctx: &egui::Context, st: &mut UiState) {
+    if !st.hotkeys_open {
+        return;
+    }
+    let strings = &tr().hotkeys;
+    let mut open = true;
+    // Hard cap the height so the long action list scrolls inside the window
+    // instead of growing to fill the screen. egui persists a window's size, so
+    // a previous oversized session would otherwise stay huge — `max_size` clamps
+    // that every frame. 520px shows ~20 rows; shrinks on tiny screens.
+    let screen = ctx.content_rect();
+    let max_h = (screen.height() - 48.0).clamp(240.0, 520.0);
+    let default_h = max_h.min(480.0);
+    egui::Window::new(strings.title)
+        .collapsible(false)
+        .resizable(true)
+        .default_size(egui::vec2(600.0, default_h))
+        .max_size(egui::vec2(screen.width(), max_h))
+        .open(&mut open)
+        .show(ctx, |ui| {
+            // A control surface, not copyable document text.
+            ui.style_mut().interaction.selectable_labels = false;
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+
+            ui.horizontal(|ui| {
+                ui.label("🔍");
+                let filter = ui.add(
+                    egui::TextEdit::singleline(&mut st.hotkeys_filter)
+                        .hint_text(strings.filter_hint)
+                        .desired_width(220.0),
+                );
+                // While a capture is armed, the filter must not swallow the key
+                // press — surrender its focus so the next key reaches the dialog.
+                if st.hotkeys_capture.is_some() && filter.has_focus() {
+                    ui.memory_mut(|m| m.surrender_focus(filter.id));
+                }
+                if let Some(status) = &st.hotkeys_status {
+                    ui.label(
+                        egui::RichText::new(status).color(egui::Color32::from_rgb(140, 200, 140)),
+                    );
+                }
+            });
+            ui.separator();
+
+            let capturing = st.hotkeys_capture.is_some();
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let filter = st.hotkeys_filter.trim().to_lowercase();
+                    for category in crate::hotkeys::Category::ALL {
+                        ui.label(
+                            egui::RichText::new(category.label())
+                                .strong()
+                                .color(egui::Color32::from_gray(150)),
+                        );
+                        for action in category.actions() {
+                            let label = action.label();
+                            if !filter.is_empty() && !label.to_lowercase().contains(&filter) {
+                                continue;
+                            }
+                            hotkey_row(ui, st, *action, capturing);
+                        }
+                        ui.separator();
+                    }
+                });
+
+            ui.horizontal(|ui| {
+                if ui
+                    .button(strings.reset_all_button)
+                    .on_hover_text(strings.reset_all_hint)
+                    .clicked()
+                {
+                    st.hotkey_req = Some(crate::hotkeys::HotkeyRequest::ResetAll);
+                }
+                ui.label(
+                    egui::RichText::new(strings.os_shortcuts_hint)
+                        .weak()
+                        .small(),
+                );
+            });
+        });
+    // Closing the window (X) must also disarm any armed capture — otherwise the
+    // next key press would be swallowed by a dialog that's no longer on screen.
+    if !open {
+        st.hotkeys_capture = None;
+        st.hotkeys_status = None;
+    }
+    st.hotkeys_open = open;
+}
+
+/// One action row in the Hotkeys page: label, current bindings, and the
+/// Add / Replace / Clear / Reset controls (or the capture prompt while armed).
+fn hotkey_row(
+    ui: &mut egui::Ui,
+    st: &mut UiState,
+    action: crate::hotkeys::Action,
+    capturing: bool,
+) {
+    use crate::hotkeys::{CaptureMode, HotkeyRequest};
+    let strings = &tr().hotkeys;
+    // Stable per-action id (the serialized token) so egui keeps the row's
+    // capture/focus state straight across frames.
+    ui.push_id(action.id(), |ui| {
+        let bindings = st.hotkeys.bindings_for(action);
+        let keys = if bindings.is_empty() {
+            "—".to_string()
+        } else {
+            bindings
+                .iter()
+                .map(|b| b.label())
+                .collect::<Vec<_>>()
+                .join(" / ")
+        };
+        let this_capturing = st.hotkeys_capture.map(|(a, _)| a) == Some(action);
+        ui.horizontal(|ui| {
+            ui.add_sized([220.0, 20.0], egui::Label::new(action.label()))
+                .on_hover_text(action.category().label());
+            ui.add_sized(
+                [150.0, 20.0],
+                egui::Label::new(egui::RichText::new(keys).weak()),
+            );
+            if this_capturing {
+                ui.label(
+                    egui::RichText::new(strings.press_key)
+                        .color(egui::Color32::from_rgb(220, 190, 120)),
+                );
+                // Cancel via a button, not Esc — Esc must stay capturable as a
+                // binding (and still quits outside the capture prompt).
+                if ui.button(strings.cancel).clicked() {
+                    st.hotkeys_capture = None;
+                    st.hotkeys_status = None;
+                }
+            } else {
+                let can_add = bindings.len() < 2;
+                if ui
+                    .add_enabled(can_add && !capturing, egui::Button::new(strings.add))
+                    .on_hover_text(strings.add_hint)
+                    .clicked()
+                {
+                    st.hotkeys_capture = Some((action, CaptureMode::Add));
+                }
+                if ui
+                    .add_enabled(
+                        !bindings.is_empty() && !capturing,
+                        egui::Button::new(strings.replace),
+                    )
+                    .on_hover_text(strings.replace_hint)
+                    .clicked()
+                {
+                    st.hotkeys_capture = Some((action, CaptureMode::Replace));
+                }
+                if ui
+                    .add_enabled(
+                        !bindings.is_empty() && !capturing,
+                        egui::Button::new(strings.clear),
+                    )
+                    .on_hover_text(strings.clear_hint)
+                    .clicked()
+                {
+                    st.hotkey_req = Some(HotkeyRequest::Clear { action });
+                }
+                if ui
+                    .add_enabled(!capturing, egui::Button::new(strings.reset))
+                    .on_hover_text(strings.reset_hint)
+                    .clicked()
+                {
+                    st.hotkey_req = Some(HotkeyRequest::ResetOne { action });
+                }
+            }
+        });
+    });
+}
+
 /// First-run onboarding, rendered *inside* the library view when no library folder
 /// is configured yet (the library is the home screen, so there's no separate "no
 /// comic open" page). Centered mascot + the two ways to get going: pick a library
@@ -1617,7 +2039,10 @@ fn onboarding(ui: &mut egui::Ui, st: &mut UiState) {
     if st.logo.is_none()
         && let Some(img) = decode_logo()
     {
-        st.logo = Some(ui.ctx().load_texture("yosh_logo", img, egui::TextureOptions::LINEAR));
+        st.logo = Some(
+            ui.ctx()
+                .load_texture("yosh_logo", img, egui::TextureOptions::LINEAR),
+        );
     }
     ui.add_space(ui.available_height() * 0.16);
     ui.vertical_centered(|ui| {
@@ -1626,10 +2051,10 @@ fn onboarding(ui: &mut egui::Ui, st: &mut UiState) {
         if let Some(tex) = &st.logo {
             let [w, h] = tex.size();
             let scale = 120.0 / h as f32;
-            ui.add(egui::Image::new(tex).fit_to_exact_size(egui::vec2(
-                w as f32 * scale,
-                h as f32 * scale,
-            )));
+            ui.add(
+                egui::Image::new(tex)
+                    .fit_to_exact_size(egui::vec2(w as f32 * scale, h as f32 * scale)),
+            );
         } else {
             ui.label(egui::RichText::new("📖").size(56.0));
         }
@@ -1654,7 +2079,9 @@ fn onboarding(ui: &mut egui::Ui, st: &mut UiState) {
             st.pending_library = Some(p);
         }
         if ui
-            .add(egui::Button::new(egui::RichText::new(tr().open_file).size(18.0)))
+            .add(egui::Button::new(
+                egui::RichText::new(tr().open_file).size(18.0),
+            ))
             .clicked()
             && let Some(p) = rfd::FileDialog::new()
                 .set_title(tr().dlg_open_file)
@@ -1670,7 +2097,9 @@ fn onboarding(ui: &mut egui::Ui, st: &mut UiState) {
             st.pending_open = Some(p);
         }
         if ui
-            .add(egui::Button::new(egui::RichText::new(tr().open_folder).size(18.0)))
+            .add(egui::Button::new(
+                egui::RichText::new(tr().open_folder).size(18.0),
+            ))
             .clicked()
             && let Some(p) = rfd::FileDialog::new()
                 .set_title(tr().dlg_open_folder)
@@ -1733,12 +2162,19 @@ fn library_sections(ui: &mut egui::Ui, st: &mut UiState, lib: &Library, libctx: 
     ui.spacing_mut().scroll.fade.strength = 0.0;
     ui.add_space(4.0);
     ui.horizontal(|ui| {
-        if ui.button(tr().rescan).on_hover_text(tr().rescan_tip).clicked() {
+        if ui
+            .button(tr().rescan)
+            .on_hover_text(tr().rescan_tip)
+            .clicked()
+        {
             st.rescan = true;
         }
         // Set/change the library root lives here (rare action), not in the top bar —
         // mirrors the Android library's "Change library…".
-        if ui.button(tr().change_library).on_hover_text(tr().change_library_tip).clicked()
+        if ui
+            .button(tr().change_library)
+            .on_hover_text(tr().change_library_tip)
+            .clicked()
             && let Some(p) = rfd::FileDialog::new()
                 .set_title(tr().dlg_library)
                 .pick_folder()
@@ -1809,11 +2245,7 @@ fn library_sections(ui: &mut egui::Ui, st: &mut UiState, lib: &Library, libctx: 
                     // rather than pushed to the far right: text near the right edge
                     // of this nested scroll-area layout doesn't paint reliably.
                     ui.add_space(10.0);
-                    ui.label(
-                        egui::RichText::new(format!("· {status}"))
-                            .size(13.0)
-                            .weak(),
-                    );
+                    ui.label(egui::RichText::new(format!("· {status}")).size(13.0).weak());
                 },
             );
             let rect = header.response.rect;
@@ -1842,8 +2274,8 @@ fn library_sections(ui: &mut egui::Ui, st: &mut UiState, lib: &Library, libctx: 
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             for (v, state) in series.volumes.iter().zip(&states) {
-                                let is_current = libctx.current_key
-                                    == Some(v.path.to_string_lossy().as_ref());
+                                let is_current =
+                                    libctx.current_key == Some(v.path.to_string_lossy().as_ref());
                                 volume_cell(
                                     ui,
                                     st,

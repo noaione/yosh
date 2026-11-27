@@ -511,6 +511,7 @@ pub static PT: Strings = Strings {
             "Girar 90°",
             "Mostrar no Explorer",
             "Sair/Fechar",
+            "ligar/desligar a ampliação com IA neste livro",
         ],
         status_set: |action, binding| format!("{action} → {binding}"),
         status_conflict: |action| format!("Conflito com “{action}” — remova ou reatribua primeiro"),

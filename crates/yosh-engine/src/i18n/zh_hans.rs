@@ -490,6 +490,7 @@ pub static ZH_HANS: Strings = Strings {
             "旋转 90°",
             "在资源管理器中显示",
             "退出/关闭",
+            "开/关本书的 AI 超分辨率",
         ],
         status_set: |action, binding| format!("{action} → {binding}"),
         status_conflict: |action| format!("与“{action}”冲突 — 请先移除或重新分配"),

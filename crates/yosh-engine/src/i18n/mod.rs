@@ -219,7 +219,7 @@ pub struct HotkeyStrings {
     pub drop_files: &'static str,
     pub help_footer: &'static str,
     pub categories: [&'static str; 5],
-    pub actions: [&'static str; 32],
+    pub actions: [&'static str; 33],
     pub status_set: fn(&str, &str) -> String,
     pub status_conflict: fn(&str) -> String,
     pub status_cleared: fn(&str) -> String,
