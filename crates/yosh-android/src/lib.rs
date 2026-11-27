@@ -27,18 +27,18 @@ use winit::application::ApplicationHandler;
 use winit::event::{ElementState, KeyEvent, Touch, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::platform::android::activity::AndroidApp;
 use winit::platform::android::EventLoopBuilderExtAndroid;
+use winit::platform::android::activity::AndroidApp;
 use winit::window::{Window, WindowId};
 
 use yosh_engine::gesture::{GestureCtx, GestureEvent, Phase, TouchGestures};
 use yosh_engine::gpu::GpuContext;
-use yosh_engine::i18n::{self, tr, Lang};
+use yosh_engine::i18n::{self, Lang, tr};
 use yosh_engine::layout::Layout;
 use yosh_engine::page::{FitMode, PagePipeline};
 use yosh_engine::pool::{DecodePool, Waker};
 use yosh_engine::reader::{Budget, DeviceTier, Direction, Reader, Viewport};
-use yosh_engine::source::{is_image_ext, FolderSource, PageSource, SevenzSource, ZipSource};
+use yosh_engine::source::{FolderSource, PageSource, SevenzSource, ZipSource, is_image_ext};
 // RAR/CBR is gated behind the off-by-default `rar` feature (Linux/CI builds only —
 // see Cargo.toml). The engine only exposes `RarSource` when its `rar` feature is on.
 #[cfg(feature = "rar")]
@@ -72,13 +72,22 @@ fn android_main(app: AndroidApp) {
     let positions = pos_path.as_deref().map(load_positions).unwrap_or_default();
     // Reading progress (furthest page seen + total) → the library's read states.
     let progress_path = app.internal_data_path().map(|p| p.join("progress.tsv"));
-    let progress = progress_path.as_deref().map(load_progress).unwrap_or_default();
+    let progress = progress_path
+        .as_deref()
+        .map(load_progress)
+        .unwrap_or_default();
     // Series the user collapsed in the library (default expanded).
     let collapsed_path = app.internal_data_path().map(|p| p.join("collapsed.txt"));
-    let collapsed = collapsed_path.as_deref().map(load_collapsed).unwrap_or_default();
+    let collapsed = collapsed_path
+        .as_deref()
+        .map(load_collapsed)
+        .unwrap_or_default();
     // Most-recently-read volume keys (MRU, newest first): resume target + shelf.
     let recents_path = app.internal_data_path().map(|p| p.join("recents.txt"));
-    let recents = recents_path.as_deref().map(load_recents).unwrap_or_default();
+    let recents = recents_path
+        .as_deref()
+        .map(load_recents)
+        .unwrap_or_default();
     let lib_dir_file = app.internal_data_path().map(|p| p.join("libroot.txt"));
     let init_lib_dir = lib_dir_file
         .as_deref()
@@ -88,24 +97,23 @@ fn android_main(app: AndroidApp) {
         .unwrap_or_else(|| PathBuf::from("/storage/emulated/0"));
     // Persisted viewing options (direction / layout / fit); default RTL manga order.
     let view_file = app.internal_data_path().map(|p| p.join("view.txt"));
-    let init_view = view_file
-        .as_deref()
-        .map(load_view)
-        .unwrap_or((
-            Direction::Rtl,
-            LayoutMode::Single,
-            FitMode::Window,
-            true,
-            false,
-            true,
-            ThemePref::System,
-            PerfPref::Auto,
-            false,
-            DEFAULT_SPINE_STRENGTH,
-            false,
-            VolKeys::Off,
-            None,
-        ));
+    let init_view = view_file.as_deref().map(load_view).unwrap_or((
+        Direction::Rtl,
+        LayoutMode::Single,
+        FitMode::Window,
+        true,
+        false,
+        true,
+        ThemePref::System,
+        PerfPref::Auto,
+        false,
+        DEFAULT_SPINE_STRENGTH,
+        false,
+        VolKeys::Off,
+        None,
+        ColorDetectionPref::Traditional,
+        DEFAULT_SPINE_WIDTH,
+    ));
     // Volume keys are delivered to us (winit's default hands them straight to the
     // OS): with the "Volume keys turn pages" option on they flip while reading.
     // Every other press is passed back to the system via `adjust_volume`.
@@ -182,6 +190,8 @@ const SAVE_DEBOUNCE: Duration = Duration::from_secs(2);
 
 /// Spine-shadow peak darkening when the user hasn't picked one (matches desktop).
 const DEFAULT_SPINE_STRENGTH: f32 = 0.55;
+/// Historical spine-shadow width. UI permits 25%, 50%, 75%, or 100% of this.
+const DEFAULT_SPINE_WIDTH: f32 = 1.0;
 
 /// Result of a background open: the comic's identity key (path or content:// URI)
 /// and its page source, or a message to log. The key travels *with* the result
@@ -461,10 +471,11 @@ struct App {
     /// OS, whose language (`system_lang`) is read once per App build.
     lang_pref: Option<Lang>,
     system_lang: Lang,
-    /// Book-gutter shading on un-joined two-page spreads, and its peak darkening
-    /// (persisted in view.txt; toggled in options). The reader takes the product.
+    /// Book-gutter shading on un-joined two-page spreads, its peak darkening, and
+    /// width (persisted in view.txt; toggled in options).
     spine_shadow_on: bool,
     spine_shadow_strength: f32,
+    spine_shadow_width: f32,
     /// Chrome theme preference (persisted in view.txt; toggled in options).
     theme: ThemePref,
     /// Performance profile (persisted in view.txt; toggled in options). Applied
@@ -477,6 +488,8 @@ struct App {
     /// a budget at runtime without re-reading `/proc`.
     mem_budget_mb: u64,
     cpus: usize,
+    /// Color-stored page classification before HQ downscale.
+    color_detection: ColorDetectionPref,
     /// Cached OS night-mode flag (re-read on resume); resolves `ThemePref::System`.
     system_dark: bool,
     /// Light/dark actually pushed into the egui context (`ctx.set_visuals` is
@@ -522,9 +535,7 @@ fn vol_state(
 ) -> VolState {
     match progress.get(key) {
         Some(&(furthest, total)) if total > 0 && furthest >= total => VolState::Finished,
-        Some(&(furthest, total)) => {
-            VolState::InProgress(furthest as f32 / total.max(1) as f32)
-        }
+        Some(&(furthest, total)) => VolState::InProgress(furthest as f32 / total.max(1) as f32),
         None if positions.contains_key(key) => VolState::InProgress(0.0),
         None => VolState::Unread,
     }
@@ -553,7 +564,11 @@ const SERIES_MAX_DEPTH: usize = 5;
 /// Walk `root` off-thread and group its comics into [`Series`] — every folder
 /// that directly holds at least one volume. Sent back whole (drained in render
 /// like the cover decodes), so a deep tree or slow storage never hitches the UI.
-fn spawn_library_scan(root: PathBuf, tx: std::sync::mpsc::Sender<Vec<Series>>, waker: Option<Waker>) {
+fn spawn_library_scan(
+    root: PathBuf,
+    tx: std::sync::mpsc::Sender<Vec<Series>>,
+    waker: Option<Waker>,
+) {
     std::thread::spawn(move || {
         let mut out = Vec::new();
         if walk_series(&root, 0, &mut out) {
@@ -585,7 +600,9 @@ fn spawn_library_scan(root: PathBuf, tx: std::sync::mpsc::Sender<Vec<Series>>, w
 /// (returns true; the caller adds it and does not descend), archives become
 /// volumes, and remaining sub-folders recurse as potential series.
 fn walk_series(dir: &Path, depth: usize, out: &mut Vec<Series>) -> bool {
-    let Ok(rd) = std::fs::read_dir(dir) else { return false };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
     let mut volumes: Vec<PathBuf> = Vec::new();
     let mut subdirs: Vec<PathBuf> = Vec::new();
     for e in rd.flatten() {
@@ -604,7 +621,9 @@ fn walk_series(dir: &Path, depth: usize, out: &mut Vec<Series>) -> bool {
         }
     }
     if !volumes.is_empty() {
-        volumes.sort_by(|a, b| natord::compare(&name_of(a).to_lowercase(), &name_of(b).to_lowercase()));
+        volumes.sort_by(|a, b| {
+            natord::compare(&name_of(a).to_lowercase(), &name_of(b).to_lowercase())
+        });
         // Captions drop the head the whole series repeats, so they're a per-series
         // computation — done here, on the scan thread, never per frame.
         let names: Vec<String> = volumes.iter().map(|p| name_of(p)).collect();
@@ -804,6 +823,56 @@ impl PerfPref {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ColorDetectionPref {
+    Off,
+    Traditional,
+    Ml,
+    Ogsox,
+}
+
+impl ColorDetectionPref {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Traditional => "traditional",
+            Self::Ml => "ml",
+            Self::Ogsox => "ogsox",
+        }
+    }
+
+    fn parse(tok: Option<&&str>) -> Self {
+        match tok {
+            Some(&"off") => Self::Off,
+            Some(&"ml") => Self::Ml,
+            Some(&"ogsox") => Self::Ogsox,
+            _ => Self::Traditional,
+        }
+    }
+
+    fn decode_options(self) -> yosh_engine::decode::DecodeOptions {
+        use yosh_engine::decode::{ColorDetection, DecodeOptions};
+        DecodeOptions {
+            color_detection: match self {
+                Self::Off => ColorDetection::Off,
+                Self::Traditional => ColorDetection::Traditional,
+                Self::Ml => ColorDetection::Ml,
+                Self::Ogsox => ColorDetection::Ogsox,
+            },
+        }
+    }
+
+    /// Low-tier devices skip ML's extra CPU work but retain the user's ML choice
+    /// for when a higher tier becomes active.
+    fn decode_options_for_tier(self, tier: DeviceTier) -> yosh_engine::decode::DecodeOptions {
+        if matches!(self, Self::Ml | Self::Ogsox) && tier == DeviceTier::Low {
+            Self::Traditional.decode_options()
+        } else {
+            self.decode_options()
+        }
+    }
+}
+
 /// Cross-shell actions an egui frame requests (handled after the egui run, since
 /// they need `Shell` state the reader/render path doesn't own).
 #[derive(Default)]
@@ -897,7 +966,9 @@ impl ApplicationHandler for Shell {
 
         // First launch (or a forced rebuild): full build.
         let instance = GpuContext::create_instance();
-        let surface = instance.create_surface(window.clone()).expect("create surface");
+        let surface = instance
+            .create_surface(window.clone())
+            .expect("create surface");
         // A phone has exactly one GPU, so the preference picks no different
         // adapter — but `LowPower` is the honest hint to the driver's power
         // governor for a workload that draws a couple of quads per frame.
@@ -948,7 +1019,9 @@ impl ApplicationHandler for Shell {
             config.format,
             egui_wgpu::RendererOptions::default(),
         );
-        let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
         let (mem_budget_mb, total_mb) = device_mem();
         let max_khz = max_cpu_khz();
         let auto_tier = device_tier(total_mb, max_khz);
@@ -982,11 +1055,17 @@ impl ApplicationHandler for Shell {
         reader.transition_enabled = self.init_view.3; // page-turn animation (persisted; default on)
         // No-upscale fit (persisted; default off = stretch small pages, as before).
         reader.fit_no_upscale = self.init_view.10;
-        // Spine shadow: the shell owns on/off × strength, the reader takes one number.
-        reader.spine_strength = if self.init_view.8 { self.init_view.9 } else { 0.0 };
+        // Spine shadow: shell owns on/off × strength; width stays independent.
+        reader.spine_strength = if self.init_view.8 {
+            self.init_view.9
+        } else {
+            0.0
+        };
+        reader.spine_width = self.init_view.14;
         // Landing decodes schedule their own frame from the worker thread; every
         // pool this reader builds inherits the callback.
         reader.set_waker(self.frame_waker.clone());
+        reader.decode_options = self.init_view.13.decode_options_for_tier(tier);
         let (thumb_tx, thumb_rx) = std::sync::mpsc::channel();
         let (series_tx, series_rx) = std::sync::mpsc::channel();
         let (info_tx, info_rx) = std::sync::mpsc::channel();
@@ -994,7 +1073,10 @@ impl ApplicationHandler for Shell {
         // On-disk cover-thumbnail cache dir (app-private `…/thumbs`): covers load
         // from here instead of re-decoding the full first page on every open. It's
         // owned by the cover worker, the only thing that touches it.
-        let thumb_cache_dir = self.android_app.internal_data_path().map(|p| p.join("thumbs"));
+        let thumb_cache_dir = self
+            .android_app
+            .internal_data_path()
+            .map(|p| p.join("thumbs"));
         let cover_tx = spawn_cover_worker(thumb_cache_dir, thumb_tx, self.frame_waker.clone());
         self.app = Some(App {
             window: window.clone(),
@@ -1047,11 +1129,13 @@ impl ApplicationHandler for Shell {
             system_lang,
             spine_shadow_on: self.init_view.8,
             spine_shadow_strength: self.init_view.9,
+            spine_shadow_width: self.init_view.14,
             theme: self.init_view.6,
             perf,
             auto_tier,
             mem_budget_mb,
             cpus,
+            color_detection: self.init_view.13,
             system_dark: system_dark(&self.android_app),
             applied_light: None,
         });
@@ -1173,7 +1257,11 @@ impl ApplicationHandler for Shell {
         }
         log::warn!(
             "memory warning: shed {shed_lq} LQ previews + the texture pool{}",
-            if dropped_park { " + the parked source" } else { "" },
+            if dropped_park {
+                " + the parked source"
+            } else {
+                ""
+            },
         );
     }
 
@@ -1362,8 +1450,9 @@ impl Shell {
             TouchPhase::Ended => Phase::End,
             TouchPhase::Cancelled => Phase::Cancel,
         };
-        let resp =
-            self.gestures.on_touch(&mut app.reader, &ctx, phase, id, x, y, Instant::now());
+        let resp = self
+            .gestures
+            .on_touch(&mut app.reader, &ctx, phase, id, x, y, Instant::now());
         // Load-bearing: this loop buys no frame per event, so a gesture that moved
         // the reader has to ask for one explicitly. Done inside the `app` borrow,
         // before the events (whose handlers need all of `self`).
@@ -1401,7 +1490,9 @@ impl Shell {
         if ev.state != ElementState::Pressed {
             return;
         }
-        let PhysicalKey::Code(code) = ev.physical_key else { return };
+        let PhysicalKey::Code(code) = ev.physical_key else {
+            return;
+        };
         let Some(app) = self.app.as_ref() else {
             // No reader yet: still let the rocker work.
             if let Some(adj) = volume_adjust(code) {
@@ -1660,7 +1751,11 @@ impl Shell {
             .unwrap_or(false);
         // In scroll mode there are no discrete pages to flip, so the side edges fall
         // through to the center action (toggle the reading chrome).
-        let scroll_mode = self.app.as_ref().map(|a| a.reader.scroll_mode).unwrap_or(false);
+        let scroll_mode = self
+            .app
+            .as_ref()
+            .map(|a| a.reader.scroll_mode)
+            .unwrap_or(false);
         if !scroll_mode && x < w * EDGE_ZONE as f64 {
             // Left edge: next in RTL, previous in LTR.
             self.flip(if rtl { 1 } else { -1 });
@@ -1693,7 +1788,11 @@ impl Shell {
         // Base "current" on the pending target while an open is in flight, so a
         // second next-book tap advances from the not-yet-loaded neighbour instead
         // of asking for it again.
-        let Some(cur) = self.opening_key.clone().or_else(|| self.current_key.clone()) else {
+        let Some(cur) = self
+            .opening_key
+            .clone()
+            .or_else(|| self.current_key.clone())
+        else {
             return SibLookup::Missing;
         };
         let cur_path = PathBuf::from(&cur);
@@ -1971,7 +2070,9 @@ impl Shell {
     /// thread: they are small, now rare, and `suspended()` must have them on disk
     /// before it returns.
     fn flush_saves(&mut self, force: bool) {
-        let Some(since) = self.dirty_since else { return };
+        let Some(since) = self.dirty_since else {
+            return;
+        };
         if !force && since.elapsed() < SAVE_DEBOUNCE {
             return;
         }
@@ -2028,6 +2129,8 @@ impl Shell {
                 app.reader.fit_no_upscale,
                 app.vol_keys,
                 app.lang_pref,
+                app.color_detection,
+                app.spine_shadow_width,
             );
         }
         if std::mem::take(&mut self.dirty_libroot)
@@ -2061,7 +2164,9 @@ impl Shell {
         let (Some(key), Some(app)) = (self.current_key.as_deref(), self.app.as_ref()) else {
             return;
         };
-        let Some(src) = &app.reader.source else { return };
+        let Some(src) = &app.reader.source else {
+            return;
+        };
         let len = src.len();
         if len == 0 {
             return;
@@ -2128,18 +2233,16 @@ fn attach_source(
     src: Arc<dyn PageSource>,
     start: usize,
 ) {
-    let pool = DecodePool::new(
-        src.clone(),
-        device.clone(),
-        queue.clone(),
-        reader.tex_pool.clone(),
-        reader.workers,
-    );
+    let pool = DecodePool::new(src.clone(), device.clone(), queue.clone(), reader.tex_pool.clone(), reader.workers);
     // A new pool starts wakerless: re-install the shell's callback or this book's
     // decodes would land without ever scheduling the frame that draws them.
     pool.set_waker(reader.waker.clone());
+    pool.set_decode_options(reader.decode_options);
     reader.pool = Some(pool);
     reader.reset_volume_state();
+    reader.cache.clear();
+    reader.lq_cache.clear();
+    reader.failed.clear();
     reader.rotation = 0; // each comic opens upright (mirrors the desktop shell)
     reader.source = Some(src);
     reader.open_at(start);
@@ -2153,7 +2256,8 @@ fn attach_source(
 /// The persisted viewing options, in `view.txt`'s positional order: direction,
 /// layout mode, fit, page-turn animation, scroll mode, resume-on-startup, chrome
 /// theme, performance profile, spine shadow on/off, spine-shadow strength,
-/// no-upscale fit, volume keys turn pages.
+/// no-upscale fit, volume-key behavior, UI language, color-page detection, and
+/// spine-shadow width.
 type InitView = (
     Direction,
     LayoutMode,
@@ -2168,6 +2272,8 @@ type InitView = (
     bool,
     VolKeys,
     Option<Lang>,
+    ColorDetectionPref,
+    f32,
 );
 
 /// Load the persisted per-comic positions (one `index\tkey` line each).
@@ -2184,10 +2290,12 @@ fn load_view(path: &Path) -> InitView {
         ThemePref::System,
         PerfPref::Auto,
     );
-    let (mut spine, mut spine_strength) = (false, DEFAULT_SPINE_STRENGTH);
+    let (mut spine, mut spine_strength, mut spine_width) =
+        (false, DEFAULT_SPINE_STRENGTH, DEFAULT_SPINE_WIDTH);
     let mut no_upscale = false;
     let mut vol_keys = VolKeys::Off;
     let mut lang = None;
+    let mut color = ColorDetectionPref::Traditional;
     if let Ok(s) = std::fs::read_to_string(path) {
         let t: Vec<&str> = s.trim().split(',').collect();
         if t.first() == Some(&"ltr") {
@@ -2225,16 +2333,54 @@ fn load_view(path: &Path) -> InitView {
             .unwrap_or(DEFAULT_SPINE_STRENGTH);
         // 11th slot: no-upscale fit; absent (older files) ⇒ off (stretch to fit).
         no_upscale = t.get(10) == Some(&"noupscale");
-        // 12th slot: volume keys turn pages (and which way); absent (older files) ⇒ off.
+        // 12th slot: volume keys turn pages (and which way); absent ⇒ off.
         vol_keys = VolKeys::parse(t.get(11));
         // 13th slot: UI language token; absent or "system" ⇒ follow the OS.
         lang = t.get(12).and_then(|tok| Lang::from_token(tok));
+        // Color detection is appended after volume keys and language. Older OGSOV
+        // builds stored it in slot 12 before those settings existed. `off` is
+        // ambiguous with the existing volume-key value, so preserve the latter.
+        let legacy_width_layout =
+            t.len() == 13 && t.get(12).and_then(|v| v.parse::<i32>().ok()).is_some();
+        let color_slot = if t.len() >= 14 {
+            t.get(13)
+        } else if legacy_width_layout {
+            t.get(11)
+        } else if matches!(t.get(11), Some(&"traditional") | Some(&"ml")) {
+            t.get(11)
+        } else {
+            None
+        };
+        color = ColorDetectionPref::parse(color_slot);
+        // 15th slot: spine-shadow width as a whole percent; absent ⇒ 100%.
+        spine_width = t
+            .get(14)
+            .or_else(|| legacy_width_layout.then(|| &t[12]))
+            .and_then(|v| v.parse::<i32>().ok())
+            .map(|p| p.clamp(25, 100) as f32 / 100.0)
+            .unwrap_or(DEFAULT_SPINE_WIDTH);
     }
-    (dir, lay, fit, anim, scroll, resume, theme, perf, spine, spine_strength, no_upscale, vol_keys, lang)
+    (
+        dir,
+        lay,
+        fit,
+        anim,
+        scroll,
+        resume,
+        theme,
+        perf,
+        spine,
+        spine_strength,
+        no_upscale,
+        vol_keys,
+        lang,
+        color,
+        spine_width,
+    )
 }
 
 /// Persist viewing options as
-/// "dir,layout,fit,anim,scroll,resume,theme,perf,spine,spine_strength,no_upscale,vol_keys,lang".
+/// "dir,layout,fit,anim,scroll,resume,theme,perf,spine,spine_strength,no_upscale,vol_keys,lang,color,spine_width".
 #[allow(clippy::too_many_arguments)]
 fn save_view(
     path: &Path,
@@ -2251,6 +2397,8 @@ fn save_view(
     no_upscale: bool,
     vol_keys: VolKeys,
     lang: Option<Lang>,
+    color: ColorDetectionPref,
+    spine_width: f32,
 ) {
     let d = if dir == Direction::Rtl { "rtl" } else { "ltr" };
     let l = lay.label();
@@ -2270,7 +2418,12 @@ fn save_view(
     let nu = if no_upscale { "noupscale" } else { "stretch" };
     let vk = vol_keys.label();
     let lg = lang.map_or("system", Lang::token);
-    write_atomic(path, &format!("{d},{l},{f},{a},{s},{r},{t},{p},{sp},{ss},{nu},{vk},{lg}"));
+    let c = color.label();
+    let sw = (spine_width.clamp(0.25, 1.0) * 100.0).round() as i32;
+    write_atomic(
+        path,
+        &format!("{d},{l},{f},{a},{s},{r},{t},{p},{sp},{ss},{nu},{vk},{lg},{c},{sw}"),
+    );
 }
 
 fn load_progress(path: &std::path::Path) -> HashMap<String, (u32, u32)> {
@@ -2291,14 +2444,24 @@ fn load_progress(path: &std::path::Path) -> HashMap<String, (u32, u32)> {
 
 fn load_collapsed(path: &std::path::Path) -> std::collections::HashSet<PathBuf> {
     std::fs::read_to_string(path)
-        .map(|s| s.lines().filter(|l| !l.is_empty()).map(PathBuf::from).collect())
+        .map(|s| {
+            s.lines()
+                .filter(|l| !l.is_empty())
+                .map(PathBuf::from)
+                .collect()
+        })
         .unwrap_or_default()
 }
 
 /// Load the most-recently-read list (one volume key per line, newest first).
 fn load_recents(path: &std::path::Path) -> Vec<String> {
     std::fs::read_to_string(path)
-        .map(|s| s.lines().filter(|l| !l.is_empty()).map(String::from).collect())
+        .map(|s| {
+            s.lines()
+                .filter(|l| !l.is_empty())
+                .map(String::from)
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -2358,7 +2521,11 @@ fn install_fonts(ctx: &egui::Context, cjk_face: u32) {
     if let Some(cjk) = cjk_font(cjk_face) {
         fonts.font_data.insert("cjk".to_owned(), cjk);
         for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-            fonts.families.entry(fam).or_default().push("cjk".to_owned());
+            fonts
+                .families
+                .entry(fam)
+                .or_default()
+                .push("cjk".to_owned());
         }
     }
     ctx.set_fonts(fonts);
@@ -2768,8 +2935,12 @@ fn seekbar(
                     };
                     let fit_rich = match fit {
                         FitMode::Window => egui::RichText::new(ph::ARROWS_OUT).size(22.0),
-                        FitMode::Width => egui::RichText::new(ph::ARROWS_OUT_LINE_HORIZONTAL).size(22.0),
-                        FitMode::Height => egui::RichText::new(ph::ARROWS_OUT_LINE_VERTICAL).size(22.0),
+                        FitMode::Width => {
+                            egui::RichText::new(ph::ARROWS_OUT_LINE_HORIZONTAL).size(22.0)
+                        }
+                        FitMode::Height => {
+                            egui::RichText::new(ph::ARROWS_OUT_LINE_VERTICAL).size(22.0)
+                        }
                         FitMode::Actual => egui::RichText::new("1:1").size(16.0),
                     }
                     .color(fit_color);
@@ -2830,10 +3001,10 @@ fn empty_state(
                     if let Some(tex) = logo {
                         let [w, h] = tex.size();
                         let scale = 84.0 / h as f32;
-                        ui.add(egui::Image::new(tex).fit_to_exact_size(egui::vec2(
-                            w as f32 * scale,
-                            h as f32 * scale,
-                        )));
+                        ui.add(
+                            egui::Image::new(tex)
+                                .fit_to_exact_size(egui::vec2(w as f32 * scale, h as f32 * scale)),
+                        );
                     } else {
                         ui.label(egui::RichText::new("📖").size(56.0));
                     }
@@ -2859,17 +3030,15 @@ fn empty_state(
                         *open_library = true;
                     }
                     if ui
-                        .add(egui::Button::new(egui::RichText::new(tr().open_file).size(18.0)))
+                        .add(egui::Button::new(
+                            egui::RichText::new(tr().open_file).size(18.0),
+                        ))
                         .clicked()
                     {
                         *open_picker = true;
                     }
                     ui.add_space(2.0);
-                    ui.label(
-                        egui::RichText::new(tr().tap_top_tip)
-                            .size(12.0)
-                            .color(weak),
-                    );
+                    ui.label(egui::RichText::new(tr().tap_top_tip).size(12.0).color(weak));
                 });
             });
         });
@@ -3011,16 +3180,24 @@ fn book_prompt_card(
                 ui.vertical_centered(|ui| {
                     if !has_sibling {
                         ui.label(
-                            egui::RichText::new(if dir > 0 { tr().last_page } else { tr().first_page })
-                                .size(18.0)
-                                .strong(),
+                            egui::RichText::new(if dir > 0 {
+                                tr().last_page
+                            } else {
+                                tr().first_page
+                            })
+                            .size(18.0)
+                            .strong(),
                         );
                         return;
                     }
                     ui.label(
-                        egui::RichText::new(if dir > 0 { tr().next_book } else { tr().previous_book })
-                            .size(18.0)
-                            .strong(),
+                        egui::RichText::new(if dir > 0 {
+                            tr().next_book
+                        } else {
+                            tr().previous_book
+                        })
+                        .size(18.0)
+                        .strong(),
                     );
                     ui.add_space(8.0);
                     let cover_w = BOOK_PROMPT_W_PT - 24.0;
@@ -3039,10 +3216,12 @@ fn book_prompt_card(
                         .clicked()
                     };
                     ui.add_space(6.0);
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(title).size(14.0)).truncate(),
+                    ui.add(egui::Label::new(egui::RichText::new(title).size(14.0)).truncate());
+                    ui.label(
+                        egui::RichText::new(tr().tap_again_to_open)
+                            .size(12.0)
+                            .weak(),
                     );
-                    ui.label(egui::RichText::new(tr().tap_again_to_open).size(12.0).weak());
                     if clicked {
                         *book_nav = dir;
                     }
@@ -3061,7 +3240,12 @@ fn translucent_popup(style: &egui::Style) -> egui::Frame {
         return frame;
     }
     let f = frame.fill;
-    frame.fill(egui::Color32::from_rgba_unmultiplied(f.r(), f.g(), f.b(), 200))
+    frame.fill(egui::Color32::from_rgba_unmultiplied(
+        f.r(),
+        f.g(),
+        f.b(),
+        200,
+    ))
 }
 
 /// A soft drop shadow riding the dragged page's leading edge (page-flip swipe), cast
@@ -3123,8 +3307,11 @@ fn zone_hints(ctx: &egui::Context, rtl: bool, scroll: bool) {
     let font = egui::FontId::proportional(18.0);
     let draw = |pos: egui::Pos2, anchor: egui::Align2, text: &str| {
         // A dark rounded backing keeps the label legible over light pages.
-        let galley =
-            painter.layout_no_wrap(text.to_owned(), font.clone(), egui::Color32::from_white_alpha(235));
+        let galley = painter.layout_no_wrap(
+            text.to_owned(),
+            font.clone(),
+            egui::Color32::from_white_alpha(235),
+        );
         let r = anchor.anchor_size(pos, galley.size());
         painter.rect_filled(
             r.expand2(egui::vec2(10.0, 6.0)),
@@ -3171,12 +3358,14 @@ fn options_popup(
     transition_on: bool,
     spine_on: bool,
     spine_strength: f32,
+    spine_width: f32,
     resume_on: bool,
     vol_keys: VolKeys,
     lang_pref: Option<Lang>,
     scroll_on: bool,
     theme: ThemePref,
     perf: PerfPref,
+    color_detection: ColorDetectionPref,
     rotation: u8,
     set_dir: &mut Option<Direction>,
     set_layout: &mut Option<LayoutMode>,
@@ -3186,12 +3375,14 @@ fn options_popup(
     set_transition: &mut Option<bool>,
     set_spine_on: &mut Option<bool>,
     set_spine_strength: &mut Option<f32>,
+    set_spine_width: &mut Option<f32>,
     set_resume: &mut Option<bool>,
     set_vol_keys: &mut Option<VolKeys>,
     set_lang: &mut Option<Option<Lang>>,
     set_scroll: &mut Option<bool>,
     set_theme: &mut Option<ThemePref>,
     set_perf: &mut Option<PerfPref>,
+    set_color_detection: &mut Option<ColorDetectionPref>,
     toggle_offset: &mut bool,
     rotate: &mut bool,
     // Status-bar height in points (the bars show while the popup is up).
@@ -3210,275 +3401,379 @@ fn options_popup(
                 // runs off both edges (the top rows were unreachable). The cap keeps
                 // the card clear of the status bar given the -40pt anchor offset.
                 let max_h = ctx.viewport_rect().height() - 80.0 - 2.0 * (top_inset + 16.0);
-                egui::ScrollArea::vertical().max_height(max_h.max(160.0)).show(ui, |ui| {
-                    ui.label(egui::RichText::new(t.reading_mode).strong());
-                    ui.horizontal(|ui| {
-                        if ui
-                            .selectable_label(!scroll_on, egui::RichText::new(t.page_flip).size(16.0))
-                            .clicked()
-                        {
-                            *set_scroll = Some(false);
-                        }
-                        if ui
-                            .selectable_label(scroll_on, egui::RichText::new(t.scroll).size(16.0))
-                            .clicked()
-                        {
-                            *set_scroll = Some(true);
-                        }
-                    });
-
-                    ui.label(egui::RichText::new(t.reading_direction).strong());
-                    ui.horizontal(|ui| {
-                        if ui
-                            .selectable_label(dir == Direction::Ltr, egui::RichText::new(t.dir_ltr).size(16.0))
-                            .clicked()
-                        {
-                            *set_dir = Some(Direction::Ltr);
-                        }
-                        if ui
-                            .selectable_label(dir == Direction::Rtl, egui::RichText::new(t.dir_rtl).size(16.0))
-                            .clicked()
-                        {
-                            *set_dir = Some(Direction::Rtl);
-                        }
-                    });
-
-                    ui.label(egui::RichText::new(t.page_layout).strong());
-                    ui.horizontal(|ui| {
-                        for (m, text) in [
-                            (LayoutMode::Single, t.single),
-                            (LayoutMode::Spread, t.two_page),
-                            (LayoutMode::Auto, t.auto),
-                        ] {
-                            if ui
-                                .selectable_label(layout == m, egui::RichText::new(text).size(16.0))
-                                .clicked()
-                            {
-                                *set_layout = Some(m);
-                            }
-                        }
-                    });
-                    // Auto resolves to single in portrait and two-page in landscape.
-                    if layout == LayoutMode::Auto {
-                        ui.label(
-                            egui::RichText::new(t.layout_auto_hint)
-                                .size(12.0)
-                                .color(egui::Color32::from_white_alpha(150)),
-                        );
-                    }
-                    // Shift which pages are paired together (e.g. so a cover sits alone).
-                    // Shown whenever the *effective* layout is a spread (incl. Auto-landscape).
-                    if effective_spread
-                        && ui
-                            .button(egui::RichText::new(t.shift_page_pairing).size(16.0))
-                            .clicked()
-                    {
-                        *toggle_offset = true;
-                    }
-
-                    ui.label(egui::RichText::new(t.fit).strong());
-                    ui.horizontal(|ui| {
-                        for (f, text) in [
-                            (FitMode::Window, t.fit_window_opt),
-                            (FitMode::Width, t.fit_width_opt),
-                            (FitMode::Height, t.fit_height_opt),
-                            (FitMode::Actual, "1:1"),
-                        ] {
-                            if ui
-                                .selectable_label(fit == f, egui::RichText::new(text).size(16.0))
-                                .clicked()
-                            {
-                                *set_fit = Some(f);
-                            }
-                        }
-                    });
-
-                    // Sits directly under the fit choices because it *modifies* them:
-                    // it bounds every fit at 100% native rather than being a fit of its
-                    // own (issue #13). Same row and wording as the desktop panel.
-                    ui.label(egui::RichText::new(t.stretch_small_pages).strong());
-                    ui.horizontal(|ui| {
-                        if ui
-                            .selectable_label(stretch_on, egui::RichText::new(t.on).size(16.0))
-                            .clicked()
-                        {
-                            *set_no_upscale = Some(false);
-                        }
-                        if ui
-                            .selectable_label(!stretch_on, egui::RichText::new(t.off).size(16.0))
-                            .clicked()
-                        {
-                            *set_no_upscale = Some(true);
-                        }
-                    });
-                    ui.label(
-                        egui::RichText::new(t.stretch_hint)
-                            .size(12.0)
-                            .color(egui::Color32::from_white_alpha(150)),
-                    );
-
-                    // Manual page rotation (single-page draws only — the engine ignores
-                    // it for spreads). Per-comic and transient: not persisted, reset to
-                    // upright on the next open, exactly like the desktop `R` key.
-                    ui.label(egui::RichText::new(t.rotation).strong());
-                    if ui
-                        .button(egui::RichText::new((t.rotate_now)(rotation as u32 * 90)).size(16.0))
-                        .clicked()
-                    {
-                        *rotate = true;
-                    }
-
-                    ui.label(egui::RichText::new(t.page_turn_animation).strong());
-                    ui.horizontal(|ui| {
-                        if ui
-                            .selectable_label(transition_on, egui::RichText::new(t.on).size(16.0))
-                            .clicked()
-                        {
-                            *set_transition = Some(true);
-                        }
-                        if ui
-                            .selectable_label(!transition_on, egui::RichText::new(t.off).size(16.0))
-                            .clicked()
-                        {
-                            *set_transition = Some(false);
-                        }
-                    });
-
-                    // Book-gutter shading only means anything on an un-joined pair, so
-                    // show it with the other spread-only controls' gate.
-                    if effective_spread {
-                        ui.label(egui::RichText::new(t.spine_shadow).strong());
+                egui::ScrollArea::vertical()
+                    .max_height(max_h.max(160.0))
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new(t.reading_mode).strong());
                         ui.horizontal(|ui| {
                             if ui
-                                .selectable_label(spine_on, egui::RichText::new(t.on).size(16.0))
+                                .selectable_label(
+                                    !scroll_on,
+                                    egui::RichText::new(t.page_flip).size(16.0),
+                                )
                                 .clicked()
                             {
-                                *set_spine_on = Some(true);
+                                *set_scroll = Some(false);
                             }
                             if ui
-                                .selectable_label(!spine_on, egui::RichText::new(t.off).size(16.0))
+                                .selectable_label(
+                                    scroll_on,
+                                    egui::RichText::new(t.scroll).size(16.0),
+                                )
                                 .clicked()
                             {
-                                *set_spine_on = Some(false);
+                                *set_scroll = Some(true);
                             }
                         });
-                        let mut strength = spine_strength;
-                        if ui
-                            .add_enabled(
-                                spine_on,
-                                egui::Slider::new(&mut strength, 0.0..=1.0)
-                                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
-                                    .text(t.strength),
-                            )
-                            .changed()
-                        {
-                            *set_spine_strength = Some(strength);
-                        }
-                    }
 
-                    ui.label(egui::RichText::new(t.resume_on_startup).strong());
-                    ui.horizontal(|ui| {
-                        if ui
-                            .selectable_label(resume_on, egui::RichText::new(t.on).size(16.0))
-                            .clicked()
-                        {
-                            *set_resume = Some(true);
-                        }
-                        if ui
-                            .selectable_label(!resume_on, egui::RichText::new(t.off).size(16.0))
-                            .clicked()
-                        {
-                            *set_resume = Some(false);
-                        }
-                    });
-
-                    // Hardware page turning (issue #16). Arrow / PageUp / PageDown /
-                    // media keys always flip; the volume rocker is opt-in because
-                    // it takes the buttons away from the volume while a book is open.
-                    ui.label(egui::RichText::new(t.vol_keys).strong());
-                    ui.horizontal(|ui| {
-                        for (v, text) in [
-                            (VolKeys::Off, t.off),
-                            (VolKeys::DownNext, t.vol_down_next),
-                            (VolKeys::UpNext, t.vol_up_next),
-                        ] {
+                        ui.label(egui::RichText::new(t.reading_direction).strong());
+                        ui.horizontal(|ui| {
                             if ui
-                                .selectable_label(vol_keys == v, egui::RichText::new(text).size(16.0))
+                                .selectable_label(
+                                    dir == Direction::Ltr,
+                                    egui::RichText::new(t.dir_ltr).size(16.0),
+                                )
                                 .clicked()
                             {
-                                *set_vol_keys = Some(v);
+                                *set_dir = Some(Direction::Ltr);
                             }
-                        }
-                    });
-                    ui.label(
-                        egui::RichText::new(t.vol_keys_hint)
-                            .size(12.0)
-                            .color(egui::Color32::from_white_alpha(150)),
-                    );
+                            if ui
+                                .selectable_label(
+                                    dir == Direction::Rtl,
+                                    egui::RichText::new(t.dir_rtl).size(16.0),
+                                )
+                                .clicked()
+                            {
+                                *set_dir = Some(Direction::Rtl);
+                            }
+                        });
 
-                    // A dropdown, not a row of buttons: the list only grows. Each
-                    // language is listed in its own script, so it's findable whatever
-                    // the UI is currently showing. Rows are padded for touch.
-                    ui.label(egui::RichText::new(t.language).strong());
-                    egui::ComboBox::from_id_salt("language")
-                        .selected_text(
-                            egui::RichText::new(i18n::lang_pref_label(lang_pref)).size(16.0),
-                        )
-                        .width(260.0)
-                        .show_ui(ui, |ui| {
-                            ui.spacing_mut().button_padding = egui::vec2(16.0, 12.0);
-                            let item = |text: &str| egui::RichText::new(text).size(18.0);
-                            if ui.selectable_label(lang_pref.is_none(), item(t.lang_system)).clicked() {
-                                *set_lang = Some(None);
+                        ui.label(egui::RichText::new(t.page_layout).strong());
+                        ui.horizontal(|ui| {
+                            for (m, text) in [
+                                (LayoutMode::Single, t.single),
+                                (LayoutMode::Spread, t.two_page),
+                                (LayoutMode::Auto, t.auto),
+                            ] {
+                                if ui
+                                    .selectable_label(
+                                        layout == m,
+                                        egui::RichText::new(text).size(16.0),
+                                    )
+                                    .clicked()
+                                {
+                                    *set_layout = Some(m);
+                                }
                             }
-                            for l in Lang::ALL {
-                                if ui.selectable_label(lang_pref == Some(l), item(l.native_name())).clicked() {
-                                    *set_lang = Some(Some(l));
+                        });
+                        // Auto resolves to single in portrait and two-page in landscape.
+                        if layout == LayoutMode::Auto {
+                            ui.label(
+                                egui::RichText::new(t.layout_auto_hint)
+                                    .size(12.0)
+                                    .color(egui::Color32::from_white_alpha(150)),
+                            );
+                        }
+                        // Shift which pages are paired together (e.g. so a cover sits alone).
+                        // Shown whenever the *effective* layout is a spread (incl. Auto-landscape).
+                        if effective_spread
+                            && ui
+                                .button(egui::RichText::new(t.shift_page_pairing).size(16.0))
+                                .clicked()
+                        {
+                            *toggle_offset = true;
+                        }
+
+                        ui.label(egui::RichText::new(t.fit).strong());
+                        ui.horizontal(|ui| {
+                            for (f, text) in [
+                                (FitMode::Window, t.fit_window_opt),
+                                (FitMode::Width, t.fit_width_opt),
+                                (FitMode::Height, t.fit_height_opt),
+                                (FitMode::Actual, "1:1"),
+                            ] {
+                                if ui
+                                    .selectable_label(
+                                        fit == f,
+                                        egui::RichText::new(text).size(16.0),
+                                    )
+                                    .clicked()
+                                {
+                                    *set_fit = Some(f);
                                 }
                             }
                         });
 
-                    ui.label(egui::RichText::new(t.theme).strong());
-                    ui.horizontal(|ui| {
-                        for (t, text) in [
-                            (ThemePref::System, t.theme_system),
-                            (ThemePref::Light, t.theme_light),
-                            (ThemePref::Dark, t.theme_dark),
-                        ] {
+                        // Sits directly under the fit choices because it *modifies* them:
+                        // it bounds every fit at 100% native rather than being a fit of its
+                        // own (issue #13). Same row and wording as the desktop panel.
+                        ui.label(egui::RichText::new(t.stretch_small_pages).strong());
+                        ui.horizontal(|ui| {
                             if ui
-                                .selectable_label(theme == t, egui::RichText::new(text).size(16.0))
+                                .selectable_label(stretch_on, egui::RichText::new(t.on).size(16.0))
                                 .clicked()
                             {
-                                *set_theme = Some(t);
+                                *set_no_upscale = Some(false);
                             }
-                        }
-                    });
+                            if ui
+                                .selectable_label(
+                                    !stretch_on,
+                                    egui::RichText::new(t.off).size(16.0),
+                                )
+                                .clicked()
+                            {
+                                *set_no_upscale = Some(true);
+                            }
+                        });
+                        ui.label(
+                            egui::RichText::new(t.stretch_hint)
+                                .size(12.0)
+                                .color(egui::Color32::from_white_alpha(150)),
+                        );
 
-                    // One profile, not individual knobs: the budget's fields are
-                    // interdependent. Auto = the hardware probe; the rest pin a tier
-                    // (Performance = no ceilings, i.e. the desktop configuration).
-                    ui.label(egui::RichText::new(t.performance).strong());
-                    ui.horizontal(|ui| {
-                        for (p, text) in [
-                            (PerfPref::Auto, t.perf_auto),
-                            (PerfPref::Low, t.perf_low),
-                            (PerfPref::Mid, t.perf_mid),
-                            (PerfPref::High, t.perf_high),
-                        ] {
+                        // Manual page rotation (single-page draws only — the engine ignores
+                        // it for spreads). Per-comic and transient: not persisted, reset to
+                        // upright on the next open, exactly like the desktop `R` key.
+                        ui.label(egui::RichText::new(t.rotation).strong());
+                        if ui
+                            .button(
+                                egui::RichText::new((t.rotate_now)(rotation as u32 * 90))
+                                    .size(16.0),
+                            )
+                            .clicked()
+                        {
+                            *rotate = true;
+                        }
+
+                        ui.label(egui::RichText::new(t.page_turn_animation).strong());
+                        ui.horizontal(|ui| {
                             if ui
-                                .selectable_label(perf == p, egui::RichText::new(text).size(16.0))
+                                .selectable_label(
+                                    transition_on,
+                                    egui::RichText::new(t.on).size(16.0),
+                                )
                                 .clicked()
                             {
-                                *set_perf = Some(p);
+                                *set_transition = Some(true);
+                            }
+                            if ui
+                                .selectable_label(
+                                    !transition_on,
+                                    egui::RichText::new(t.off).size(16.0),
+                                )
+                                .clicked()
+                            {
+                                *set_transition = Some(false);
+                            }
+                        });
+
+                        // Book-gutter shading only means anything on an un-joined pair, so
+                        // show it with the other spread-only controls' gate.
+                        if effective_spread {
+                            ui.label(egui::RichText::new(t.spine_shadow).strong());
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .selectable_label(
+                                        spine_on,
+                                        egui::RichText::new(t.on).size(16.0),
+                                    )
+                                    .clicked()
+                                {
+                                    *set_spine_on = Some(true);
+                                }
+                                if ui
+                                    .selectable_label(
+                                        !spine_on,
+                                        egui::RichText::new(t.off).size(16.0),
+                                    )
+                                    .clicked()
+                                {
+                                    *set_spine_on = Some(false);
+                                }
+                            });
+                            let mut strength = spine_strength;
+                            if ui
+                                .add_enabled(
+                                    spine_on,
+                                    egui::Slider::new(&mut strength, 0.0..=1.0)
+                                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                                        .text(t.strength),
+                                )
+                                .changed()
+                            {
+                                *set_spine_strength = Some(strength);
+                            }
+                            let mut width = spine_width;
+                            if ui
+                                .add_enabled(
+                                    spine_on,
+                                    egui::Slider::new(&mut width, 0.25..=1.0)
+                                        .step_by(0.25)
+                                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                                        .text(t.spine_shadow_width),
+                                )
+                                .changed()
+                            {
+                                *set_spine_width = Some(width);
                             }
                         }
+
+                        ui.label(egui::RichText::new(t.resume_on_startup).strong());
+                        ui.horizontal(|ui| {
+                            if ui
+                                .selectable_label(resume_on, egui::RichText::new(t.on).size(16.0))
+                                .clicked()
+                            {
+                                *set_resume = Some(true);
+                            }
+                            if ui
+                                .selectable_label(!resume_on, egui::RichText::new(t.off).size(16.0))
+                                .clicked()
+                            {
+                                *set_resume = Some(false);
+                            }
+                        });
+
+                        // Hardware page turning (issue #16). Arrow / PageUp / PageDown /
+                        // media keys always flip; the volume rocker is opt-in because
+                        // it takes the buttons away from the volume while a book is open.
+                        ui.label(egui::RichText::new(t.vol_keys).strong());
+                        ui.horizontal(|ui| {
+                            for (v, text) in [
+                                (VolKeys::Off, t.off),
+                                (VolKeys::DownNext, t.vol_down_next),
+                                (VolKeys::UpNext, t.vol_up_next),
+                            ] {
+                                if ui
+                                    .selectable_label(
+                                        vol_keys == v,
+                                        egui::RichText::new(text).size(16.0),
+                                    )
+                                    .clicked()
+                                {
+                                    *set_vol_keys = Some(v);
+                                }
+                            }
+                        });
+                        ui.label(
+                            egui::RichText::new(t.vol_keys_hint)
+                                .size(12.0)
+                                .color(egui::Color32::from_white_alpha(150)),
+                        );
+
+                        // A dropdown, not a row of buttons: the list only grows. Each
+                        // language is listed in its own script, so it's findable whatever
+                        // the UI is currently showing. Rows are padded for touch.
+                        ui.label(egui::RichText::new(t.language).strong());
+                        egui::ComboBox::from_id_salt("language")
+                            .selected_text(
+                                egui::RichText::new(i18n::lang_pref_label(lang_pref)).size(16.0),
+                            )
+                            .width(260.0)
+                            .show_ui(ui, |ui| {
+                                ui.spacing_mut().button_padding = egui::vec2(16.0, 12.0);
+                                let item = |text: &str| egui::RichText::new(text).size(18.0);
+                                if ui
+                                    .selectable_label(lang_pref.is_none(), item(t.lang_system))
+                                    .clicked()
+                                {
+                                    *set_lang = Some(None);
+                                }
+                                for l in Lang::ALL {
+                                    if ui
+                                        .selectable_label(
+                                            lang_pref == Some(l),
+                                            item(l.native_name()),
+                                        )
+                                        .clicked()
+                                    {
+                                        *set_lang = Some(Some(l));
+                                    }
+                                }
+                            });
+
+                        ui.label(egui::RichText::new(t.theme).strong());
+                        ui.horizontal(|ui| {
+                            for (t, text) in [
+                                (ThemePref::System, t.theme_system),
+                                (ThemePref::Light, t.theme_light),
+                                (ThemePref::Dark, t.theme_dark),
+                            ] {
+                                if ui
+                                    .selectable_label(
+                                        theme == t,
+                                        egui::RichText::new(text).size(16.0),
+                                    )
+                                    .clicked()
+                                {
+                                    *set_theme = Some(t);
+                                }
+                            }
+                        });
+
+                        // One profile, not individual knobs: the budget's fields are
+                        // interdependent. Auto = the hardware probe; the rest pin a tier
+                        // (Performance = no ceilings, i.e. the desktop configuration).
+                        ui.label(egui::RichText::new(t.performance).strong());
+                        ui.horizontal(|ui| {
+                            for (p, text) in [
+                                (PerfPref::Auto, t.perf_auto),
+                                (PerfPref::Low, t.perf_low),
+                                (PerfPref::Mid, t.perf_mid),
+                                (PerfPref::High, t.perf_high),
+                            ] {
+                                if ui
+                                    .selectable_label(
+                                        perf == p,
+                                        egui::RichText::new(text).size(16.0),
+                                    )
+                                    .clicked()
+                                {
+                                    *set_perf = Some(p);
+                                }
+                            }
+                        });
+                        ui.label(
+                            egui::RichText::new(t.perf_hint)
+                                .size(12.0)
+                                .color(egui::Color32::from_white_alpha(150)),
+                        );
+                        ui.label(egui::RichText::new(t.color_page_detection).strong());
+                        ui.horizontal(|ui| {
+                            for (mode, text) in [
+                                (ColorDetectionPref::Off, t.off),
+                                (
+                                    ColorDetectionPref::Traditional,
+                                    t.color_detection_traditional,
+                                ),
+                                (ColorDetectionPref::Ml, t.color_detection_ml),
+                                (ColorDetectionPref::Ogsox, t.color_detection_ogsox),
+                            ] {
+                                let enabled = match mode {
+                                    ColorDetectionPref::Ml => {
+                                        yosh_engine::decode::ml_color_detection_available()
+                                    }
+                                    ColorDetectionPref::Ogsox => {
+                                        yosh_engine::decode::ogsox_color_detection_available()
+                                    }
+                                    _ => true,
+                                };
+                                let response = ui.add_enabled(
+                                    enabled,
+                                    egui::Button::selectable(
+                                        color_detection == mode,
+                                        egui::RichText::new(text).size(16.0),
+                                    ),
+                                );
+                                if response.clicked() {
+                                    *set_color_detection = Some(mode);
+                                }
+                                if !enabled {
+                                    response.on_hover_text(t.color_detection_weights_missing);
+                                }
+                            }
+                        });
                     });
-                    ui.label(
-                        egui::RichText::new(t.perf_hint)
-                        .size(12.0)
-                        .color(egui::Color32::from_white_alpha(150)),
-                    );
-                });
             });
         });
 }
@@ -3756,7 +4051,10 @@ impl App {
         // only on a page change (see `refresh_info_meta`) so this stays per-frame cheap.
         lines.extend(self.info_meta.iter().cloned());
         if let Some(p) = self.reader.cache.get(idx) {
-            lines.push((t.info_source.to_string(), format!("{} × {}", p.src_w, p.src_h)));
+            lines.push((
+                t.info_source.to_string(),
+                format!("{} × {}", p.src_w, p.src_h),
+            ));
             lines.push((t.info_decoded.to_string(), format!("{} × {}", p.w, p.h)));
             lines.push((
                 t.info_resize.to_string(),
@@ -3765,6 +4063,10 @@ impl App {
                 } else {
                     p.path.label().to_string()
                 },
+            ));
+            lines.push((
+                t.info_detection.to_string(),
+                p.color_detection.localized_label(),
             ));
             // Single-resize invariant readout: the GPU should sample 1:1.
             let gpu = match self.reader.page_target_h(idx).cmp(&p.target_h) {
@@ -3793,9 +4095,9 @@ impl App {
         ));
         // LQ preview tier: fill progress + what's on screen for this page.
         let showing = if self.reader.cache.contains(idx) {
-            "HQ"
+            t.info_hq
         } else if self.reader.lq_cache.contains(idx) {
-            "LQ preview"
+            t.info_lq_preview
         } else {
             "—"
         };
@@ -3823,7 +4125,9 @@ impl App {
     /// are deliberately **kept** — the current page stays decoded and on screen
     /// while the new pool refills around it.
     fn apply_perf(&mut self) {
-        let tier = self.perf.tier().unwrap_or(self.auto_tier);
+        let tier = self.effective_tier();
+        self.reader
+            .set_decode_options(self.color_detection.decode_options_for_tier(tier));
         let b = Budget::for_tier(tier, self.mem_budget_mb, self.cpus);
         log::info!("perf {} → tier {tier:?}, budget: {b:?}", self.perf.label());
         let current = self.reader.index;
@@ -3854,9 +4158,14 @@ impl App {
         // thumbnail tail (`JobsKey` doesn't capture budget fields, so without this
         // the memoized key would suppress the very prefetch that refills the pool).
         pool.set_waker(self.reader.waker.clone());
+        pool.set_decode_options(self.reader.decode_options);
         self.reader.pool = Some(pool);
         self.reader.invalidate_jobs();
         self.reader.prefetch();
+    }
+
+    fn effective_tier(&self) -> DeviceTier {
+        self.perf.tier().unwrap_or(self.auto_tier)
     }
 
     /// Resolve the layout mode against the current viewport and, if it differs from
@@ -3865,7 +4174,9 @@ impl App {
     /// for fixed Single/Spread it's a per-frame no-op. Does NOT persist (the *mode*
     /// is unchanged — only its orientation-dependent resolution).
     fn apply_resolved_layout(&mut self) {
-        let desired = self.layout_mode.resolve(self.config.width, self.config.height);
+        let desired = self
+            .layout_mode
+            .resolve(self.config.width, self.config.height);
         if desired != self.reader.layout {
             self.reader.layout = desired;
             self.reader.snap_to_view_start();
@@ -3940,7 +4251,8 @@ impl App {
             .collect();
 
         let frame = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
+            wgpu::CurrentSurfaceTexture::Success(t)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 self.surface.configure(&self.ctx.device, &self.config);
                 self.window.request_redraw();
@@ -3969,7 +4281,12 @@ impl App {
                         // Letterbox behind pages: white in light/e-ink mode (a big dark
                         // fill is unusable on a reflective panel), else the dark #202020.
                         load: wgpu::LoadOp::Clear(if light {
-                            wgpu::Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+                            wgpu::Color {
+                                r: 1.0,
+                                g: 1.0,
+                                b: 1.0,
+                                a: 1.0,
+                            }
                         } else {
                             wgpu::Color {
                                 r: 32.0 / 255.0,
@@ -4001,9 +4318,11 @@ impl App {
             // `queued_covers`, so it isn't retried every frame — it just never
             // gets a thumbnail.
             let Some(img) = img else { continue };
-            let handle =
-                self.egui_ctx
-                    .load_texture(path.to_string_lossy(), img, egui::TextureOptions::default());
+            let handle = self.egui_ctx.load_texture(
+                path.to_string_lossy(),
+                img,
+                egui::TextureOptions::default(),
+            );
             self.thumb_used.insert(path.clone(), self.frame_no);
             self.thumbs.insert(path, handle);
         }
@@ -4055,7 +4374,11 @@ impl App {
         } else {
             self.info_for = None; // rebuild the metadata when the popup is next opened
         }
-        let info_lines = if show_info { self.build_info() } else { Vec::new() };
+        let info_lines = if show_info {
+            self.build_info()
+        } else {
+            Vec::new()
+        };
         let rtl = self.reader.direction == Direction::Rtl;
         let cur_dir = self.reader.direction;
         // Resolved concrete layout (apply_resolved_layout ran at the top of render),
@@ -4068,12 +4391,14 @@ impl App {
         let cur_transition = self.reader.transition_enabled;
         let cur_spine_on = self.spine_shadow_on;
         let cur_spine_strength = self.spine_shadow_strength;
+        let cur_spine_width = self.spine_shadow_width;
         let cur_resume = self.resume_on_startup;
         let cur_vol_keys = self.vol_keys;
         let cur_lang = self.lang_pref;
         let cur_scroll = self.reader.scroll_mode;
         let cur_theme = self.theme;
         let cur_perf = self.perf;
+        let cur_color_detection = self.color_detection;
         let cur_rotation = self.reader.rotation;
         let drag_seam = self.reader.drag_seam();
         let cur_zoom = self.reader.zoom;
@@ -4124,8 +4449,7 @@ impl App {
                                 label: caption.clone(),
                                 thumb: self.thumbs.get(v).cloned(),
                                 state: *st,
-                                is_current: lib.current_key
-                                    == Some(v.to_string_lossy().as_ref()),
+                                is_current: lib.current_key == Some(v.to_string_lossy().as_ref()),
                                 path: v.clone(),
                             })
                             .collect()
@@ -4211,12 +4535,14 @@ impl App {
         let mut set_transition: Option<bool> = None;
         let mut set_spine_on: Option<bool> = None;
         let mut set_spine_strength: Option<f32> = None;
+        let mut set_spine_width: Option<f32> = None;
         let mut set_resume: Option<bool> = None;
         let mut set_vol_keys: Option<VolKeys> = None;
         let mut set_lang: Option<Option<Lang>> = None;
         let mut set_scroll: Option<bool> = None;
         let mut set_theme: Option<ThemePref> = None;
         let mut set_perf: Option<PerfPref> = None;
+        let mut set_color_detection: Option<ColorDetectionPref> = None;
         let mut toggle_offset = false;
         let mut rotate = false;
         let mut cycle_fit = false;
@@ -4234,7 +4560,11 @@ impl App {
         // are often CJK) so a long name can't push the other header buttons off-screen.
         let resume_label = (len > 0).then(|| {
             let t = i18n::truncate_cols(&self.book_title, 14);
-            format!("{}  {}", egui_phosphor::fill::BOOK_OPEN, (tr().resume_book)(&t))
+            format!(
+                "{}  {}",
+                egui_phosphor::fill::BOOK_OPEN,
+                (tr().resume_book)(&t)
+            )
         });
         // While the bars are shown the window is still full-bleed (NativeActivity
         // ignores fitSystemWindows), so inset the library's top chrome by the
@@ -4276,7 +4606,10 @@ impl App {
                         // Choose-a-library-root folder browser (folders only).
                         ui.horizontal(|ui| {
                             ui.spacing_mut().button_padding = egui::vec2(14.0, 10.0);
-                            if ui.button(egui::RichText::new(tr().back).size(18.0)).clicked() {
+                            if ui
+                                .button(egui::RichText::new(tr().back).size(18.0))
+                                .clicked()
+                            {
                                 leave_browse = true;
                             }
                             if !at_root
@@ -4334,7 +4667,10 @@ impl App {
                             {
                                 enter_browse = true;
                             }
-                            if ui.button(egui::RichText::new(tr().open_file).size(18.0)).clicked() {
+                            if ui
+                                .button(egui::RichText::new(tr().open_file).size(18.0))
+                                .clicked()
+                            {
                                 reqs.open_picker = true;
                             }
                             if ui.button(egui::RichText::new("⟳").size(18.0)).clicked() {
@@ -4360,8 +4696,7 @@ impl App {
                                 ui.label(
                                     egui::RichText::new(tr().recently_read).size(18.0).strong(),
                                 );
-                                visible_covers
-                                    .extend(recents_cells.iter().map(|v| v.path.clone()));
+                                visible_covers.extend(recents_cells.iter().map(|v| v.path.clone()));
                                 egui::ScrollArea::horizontal()
                                     .id_salt("recents_row")
                                     .scroll_bar_visibility(
@@ -4445,13 +4780,15 @@ impl App {
                 if self.logo.is_none()
                     && let Some(img) = decode_logo()
                 {
-                    self.logo = Some(ctx.load_texture(
-                        "yosh_logo",
-                        img,
-                        egui::TextureOptions::LINEAR,
-                    ));
+                    self.logo =
+                        Some(ctx.load_texture("yosh_logo", img, egui::TextureOptions::LINEAR));
                 }
-                empty_state(ctx, self.logo.as_ref(), &mut reqs.open_library, &mut reqs.open_picker);
+                empty_state(
+                    ctx,
+                    self.logo.as_ref(),
+                    &mut reqs.open_library,
+                    &mut reqs.open_picker,
+                );
             } else if controls {
                 seekbar(
                     ctx,
@@ -4487,12 +4824,14 @@ impl App {
                         cur_transition,
                         cur_spine_on,
                         cur_spine_strength,
+                        cur_spine_width,
                         cur_resume,
                         cur_vol_keys,
                         cur_lang,
                         cur_scroll,
                         cur_theme,
                         cur_perf,
+                        cur_color_detection,
                         cur_rotation,
                         &mut set_dir,
                         &mut set_layout,
@@ -4501,12 +4840,14 @@ impl App {
                         &mut set_transition,
                         &mut set_spine_on,
                         &mut set_spine_strength,
+                        &mut set_spine_width,
                         &mut set_resume,
                         &mut set_vol_keys,
                         &mut set_lang,
                         &mut set_scroll,
                         &mut set_theme,
                         &mut set_perf,
+                        &mut set_color_detection,
                         &mut toggle_offset,
                         &mut rotate,
                         top_inset_pt,
@@ -4519,12 +4860,18 @@ impl App {
             // Next/prev-book boundary prompt — over the page, chrome or not.
             // (`prompt_card` is None in the library / empty state.)
             if let Some((dir, title, thumb, has_sibling)) = &prompt_card {
-                book_prompt_card(ctx, *dir, rtl, title, thumb.as_ref(), *has_sibling, &mut book_nav);
+                book_prompt_card(
+                    ctx,
+                    *dir,
+                    rtl,
+                    title,
+                    thumb.as_ref(),
+                    *has_sibling,
+                    &mut book_nav,
+                );
             }
             // Page-flip drag drop shadow — over the page, chrome or not.
-            if !library_view
-                && let Some((frac, si)) = drag_seam
-            {
+            if !library_view && let Some((frac, si)) = drag_seam {
                 drag_shadow(ctx, frac, si);
             }
         });
@@ -4668,6 +5015,12 @@ impl App {
             self.persist_view();
             self.window.request_redraw();
         }
+        if let Some(v) = set_spine_width {
+            self.spine_shadow_width = v.clamp(0.25, 1.0);
+            self.reader.spine_width = self.spine_shadow_width;
+            self.persist_view();
+            self.window.request_redraw();
+        }
         if let Some(v) = set_resume {
             self.resume_on_startup = v;
             self.persist_view();
@@ -4704,6 +5057,14 @@ impl App {
         if let Some(p) = set_perf {
             self.perf = p;
             self.apply_perf(); // live: no reopen, current page stays on screen
+            self.persist_view();
+            self.window.request_redraw();
+        }
+        if let Some(mode) = set_color_detection {
+            self.color_detection = mode;
+            self.reader
+                .set_decode_options(mode.decode_options_for_tier(self.effective_tier()));
+            self.info_for = None;
             self.persist_view();
             self.window.request_redraw();
         }
@@ -4778,7 +5139,8 @@ impl App {
                     multiview_mask: None,
                 })
                 .forget_lifetime();
-            self.egui_renderer.render(&mut egui_pass, &primitives, &screen);
+            self.egui_renderer
+                .render(&mut egui_pass, &primitives, &screen);
         }
         for id in &full_output.textures_delta.free {
             self.egui_renderer.free_texture(id);
@@ -4815,7 +5177,8 @@ impl App {
             || self.reader.animation_drawn() // page-turn / drag frame was drawn
             || prompt_visible // boundary prompt on screen (timed; same sample as draw)
             || drew_live_anim // a GIF/WebP is playing on screen
-            || egui_animating // egui fade/feedback animation mid-flight
+            || egui_animating
+        // egui fade/feedback animation mid-flight
         {
             self.window.request_redraw();
         }
@@ -4838,7 +5201,10 @@ fn book_display_name(key: &str) -> String {
         // Minimal percent-decode of just the separators SAF uses, then take the
         // final component. Good enough for a display name; fall back to the raw
         // key if there's nothing better to show.
-        let decoded = key.replace("%2F", "/").replace("%2f", "/").replace("%3A", ":");
+        let decoded = key
+            .replace("%2F", "/")
+            .replace("%2f", "/")
+            .replace("%3A", ":");
         let last = decoded
             .rsplit(['/', ':'])
             .find(|s| !s.is_empty())
