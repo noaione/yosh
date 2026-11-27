@@ -402,7 +402,7 @@ run `cargo fmt` over upstream files: upstream is not rustfmt-clean, so it only a
   `Cargo.toml` version — CI fails the release build otherwise (see below), so don't
   tag without bumping.
 - **CI** (`.github/workflows/release.yml`) builds Windows (installer + portable zip with the thumbnail
-  DLL + bare exe), Linux, macOS arm64 and the Android APK on every push to `naoX` and on `workflow_dispatch`
+  DLL + bare exe), Linux and macOS arm64 on every push to `naoX` and on `workflow_dispatch`
   as **artifacts only**, and additionally publishes a GitHub Release on `v*` tags. `ci.yml` runs clippy +
   tests on `main`/`naoX`. **Be sparing with CI runs** — validate locally first.
 - `bump-pins.yml` (manual here) opens the MangaJaNaiCLI re-pin PRs; it needs the `JANAI_BUMP_TOKEN` secret.
