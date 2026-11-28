@@ -100,6 +100,7 @@ fn rgba_image(w: u32, h: u32, pixels: Vec<u8>) -> DecodedImage {
         gray: false,
         path: ResizePath::None,
         color_detection: crate::decode::ColorDetectionOutcome::NotRun,
+        levels: None,
         pixels,
     }
 }

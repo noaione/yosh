@@ -60,6 +60,9 @@ pub struct DecodeOptions {
     pub auto_levels: bool,
     /// The autolevel's parameters (read when `auto_levels` is on).
     pub levels: crate::sr::levels::LevelsOptions,
+    /// AI upscaling also runs on a page shown *smaller* than its file (the model's output is then
+    /// downscaled by the one HQ resize), not only on one shown larger.
+    pub sr_downscaled: bool,
 }
 
 /// Color-page classification attached to decoded output for info overlays.
@@ -250,6 +253,8 @@ pub struct DecodedImage {
     pub path: ResizePath,
     /// Color classifier outcome, retained through GPU upload for info overlays.
     pub color_detection: ColorDetectionOutcome,
+    /// The autolevel curve applied to this page, if any (info overlay).
+    pub levels: Option<crate::sr::levels::Levels>,
     pub pixels: Vec<u8>,
 }
 
@@ -272,6 +277,7 @@ pub fn to_rgba_image(img: DecodedImage) -> DecodedImage {
         gray: false,
         path: img.path,
         color_detection: img.color_detection,
+        levels: img.levels,
         pixels,
     }
 }
@@ -363,7 +369,7 @@ fn downscale_gray(
     resizer: &mut Resizer,
 ) -> Result<DecodedImage, String> {
     let pixels = resize::gray_linear(gray, (w, h), (tw, target_h), resizer)?;
-    Ok(DecodedImage { w: tw, h: target_h, src_w: w, src_h: h, gray: true, path: ResizePath::GrayLinear, color_detection: ColorDetectionOutcome::NotRun, pixels })
+    Ok(DecodedImage { w: tw, h: target_h, src_w: w, src_h: h, gray: true, path: ResizePath::GrayLinear, color_detection: ColorDetectionOutcome::NotRun, levels: None, pixels })
 }
 
 /// Color strategy (MangaJaNai `standard_resize`): Lanczos3 in gamma space, no
@@ -377,7 +383,7 @@ fn downscale_color(
     resizer: &mut Resizer,
 ) -> Result<DecodedImage, String> {
     let pixels = resize::lanczos(rgba, 4, (w, h), (tw, target_h), resizer)?;
-    Ok(DecodedImage { w: tw, h: target_h, src_w: w, src_h: h, gray: false, path: ResizePath::Color, color_detection: ColorDetectionOutcome::NotRun, pixels })
+    Ok(DecodedImage { w: tw, h: target_h, src_w: w, src_h: h, gray: false, path: ResizePath::Color, color_detection: ColorDetectionOutcome::NotRun, levels: None, pixels })
 }
 
 /// [`downscale_color`] for a page with transparency: `rgba` is **straight**
@@ -415,7 +421,7 @@ fn downscale_gray_fast(
     resizer: &mut Resizer,
 ) -> Result<DecodedImage, String> {
     let pixels = resize::bilinear(gray, 1, (w, h), (tw, target_h), resizer)?;
-    Ok(DecodedImage { w: tw, h: target_h, src_w: w, src_h: h, gray: true, path: ResizePath::GrayLinear, color_detection: ColorDetectionOutcome::NotRun, pixels })
+    Ok(DecodedImage { w: tw, h: target_h, src_w: w, src_h: h, gray: true, path: ResizePath::GrayLinear, color_detection: ColorDetectionOutcome::NotRun, levels: None, pixels })
 }
 
 /// LQ color: a fast 8-bit Bilinear downscale (vs the HQ Lanczos3).
@@ -428,7 +434,7 @@ fn downscale_color_fast(
     resizer: &mut Resizer,
 ) -> Result<DecodedImage, String> {
     let pixels = resize::bilinear(rgba, 4, (w, h), (tw, target_h), resizer)?;
-    Ok(DecodedImage { w: tw, h: target_h, src_w: w, src_h: h, gray: false, path: ResizePath::Color, color_detection: ColorDetectionOutcome::NotRun, pixels })
+    Ok(DecodedImage { w: tw, h: target_h, src_w: w, src_h: h, gray: false, path: ResizePath::Color, color_detection: ColorDetectionOutcome::NotRun, levels: None, pixels })
 }
 
 /// A still page decoded at full resolution and color-managed to sRGB, before any
@@ -490,12 +496,14 @@ fn finish(p: Prepared, target_h: u32, options: DecodeOptions, resizer: &mut Resi
     // its luma first (it takes the gray path anyway once resized); a page the autolevel leaves
     // alone keeps whatever it was.
     let mut levelled_luma: Option<Vec<u8>> = None;
+    let mut applied = None;
     if options.auto_levels && opaque {
         if gray_by_channels {
-            crate::sr::levels::auto_adjust(&mut full, 1, w as usize, &options.levels);
+            applied = crate::sr::levels::auto_adjust(&mut full, 1, w as usize, &options.levels);
         } else if color_detection.is_color() == Some(false) {
             let mut luma = rgba_to_luma(&full);
-            if crate::sr::levels::auto_adjust(&mut luma, 1, w as usize, &options.levels).is_some() {
+            applied = crate::sr::levels::auto_adjust(&mut luma, 1, w as usize, &options.levels);
+            if applied.is_some() {
                 levelled_luma = Some(luma);
             }
         }
@@ -505,12 +513,12 @@ fn finish(p: Prepared, target_h: u32, options: DecodeOptions, resizer: &mut Resi
     // show the decoded pixels unaltered — no resampling, no tone remap.
     if tw == w && th == h {
         if let Some(luma) = levelled_luma {
-            return Ok(DecodedImage { w, h, src_w: w, src_h: h, gray: true, path: ResizePath::GrayFromColor, color_detection, pixels: luma });
+            return Ok(DecodedImage { w, h, src_w: w, src_h: h, gray: true, path: ResizePath::GrayFromColor, color_detection, levels: applied, pixels: luma });
         }
         if !opaque {
             premultiply_alpha(&mut full);
         }
-        return Ok(DecodedImage { w, h, src_w: w, src_h: h, gray: gray_by_channels, path: ResizePath::None, color_detection, pixels: full });
+        return Ok(DecodedImage { w, h, src_w: w, src_h: h, gray: gray_by_channels, path: ResizePath::None, color_detection, levels: applied, pixels: full });
     }
 
     let mut img = if gray_by_channels {
@@ -529,6 +537,7 @@ fn finish(p: Prepared, target_h: u32, options: DecodeOptions, resizer: &mut Resi
         downscale_transparent(&full, w, h, tw, th, resizer)
     }?;
     img.color_detection = color_detection;
+    img.levels = applied;
     Ok(img)
 }
 
@@ -571,8 +580,10 @@ pub struct SrMaster {
     /// The page has transparency: `pixels` carries straight alpha after the
     /// color (gray + alpha, or RGBA) instead of luma / packed RGB alone.
     pub alpha: bool,
-    /// The luma's levels were auto-adjusted before the model (`DecodeOptions::auto_levels`).
-    pub levels: bool,
+    /// The levels the luma was auto-adjusted by before the model (`DecodeOptions::auto_levels`).
+    pub levels: Option<crate::sr::levels::Levels>,
+    /// The page's colour decision, carried to the upscaled page (info overlay).
+    pub color_detection: ColorDetectionOutcome,
     pub pixels: Vec<u8>,
 }
 
@@ -610,22 +621,24 @@ pub fn decode_sr(
         return Ok(SrDecode::Skipped(SrSkip::Unsupported));
     }
     let p = prepare(bytes, options.color_detection)?;
-    if target_h <= p.h {
+    if target_h <= p.h && !options.sr_downscaled {
         return Ok(SrDecode::Skipped(SrSkip::NotNeeded));
     }
     let gray = sr_is_gray(&p, options.color_detection);
-    let target_scale = target_h as f32 / p.h as f32;
+    // Shown smaller than the file: still ask for the smallest model scale (1x picks it).
+    let target_scale = (target_h as f32 / p.h as f32).max(1.0);
     let alpha = !p.opaque;
+    let color_detection = p.color_detection;
     // Auto levels (the setting, on gray pages — after the colour decision above) go on the
     // luma before the model and before any compositing, so a transparent page gets the
     // levels of its own luma.
     let want_levels = gray && options.auto_levels;
-    let mut levels = false;
+    let mut levels = None;
     let outcome = if alpha {
         // Straight-alpha RGBA (a single-channel source is always opaque).
         let mut input = if gray { luma_alpha(&p.full) } else { p.full };
         if want_levels {
-            levels = crate::sr::levels::auto_adjust(&mut input, 2, p.w as usize, &options.levels).is_some();
+            levels = crate::sr::levels::auto_adjust(&mut input, 2, p.w as usize, &options.levels);
         }
         upscale_with_alpha(up, p.w, p.h, gray, &input, target_scale, cancel)
     } else {
@@ -637,7 +650,7 @@ pub fn decode_sr(
             rgba_to_rgb(&p.full)
         };
         if want_levels {
-            levels = crate::sr::levels::auto_adjust(&mut input, 1, p.w as usize, &options.levels).is_some();
+            levels = crate::sr::levels::auto_adjust(&mut input, 1, p.w as usize, &options.levels);
         }
         up.upscale(p.w, p.h, if gray { 1 } else { 3 }, &input, target_scale, cancel)
     };
@@ -649,7 +662,7 @@ pub fn decode_sr(
         SrOutcome::Failed(e) => return Err(e),
     };
     let master =
-        std::sync::Arc::new(SrMaster { model, scale, src_w: p.w, src_h: p.h, gray, alpha, levels, pixels: out });
+        std::sync::Arc::new(SrMaster { model, scale, src_w: p.w, src_h: p.h, gray, alpha, levels, color_detection, pixels: out });
     let img = sr_from_master(&master, target_h, resizer)?;
     Ok(SrDecode::Page(img, master))
 }
@@ -778,26 +791,28 @@ pub fn sr_from_master(m: &SrMaster, target_h: u32, resizer: &mut Resizer) -> Res
         };
         if tw == sw && th == sh {
             premultiply_alpha(&mut rgba);
-            DecodedImage { w: sw, h: sh, src_w: sw, src_h: sh, gray: false, path: ResizePath::None, color_detection: ColorDetectionOutcome::NotRun, pixels: rgba }
+            DecodedImage { w: sw, h: sh, src_w: sw, src_h: sh, gray: false, path: ResizePath::None, color_detection: ColorDetectionOutcome::NotRun, levels: None, pixels: rgba }
         } else {
             downscale_transparent(&rgba, sw, sh, tw, th, resizer)?
         }
     } else if m.gray {
         if tw == sw && th == sh {
-            DecodedImage { w: sw, h: sh, src_w: sw, src_h: sh, gray: true, path: ResizePath::None, color_detection: ColorDetectionOutcome::NotRun, pixels: m.pixels.clone() }
+            DecodedImage { w: sw, h: sh, src_w: sw, src_h: sh, gray: true, path: ResizePath::None, color_detection: ColorDetectionOutcome::NotRun, levels: None, pixels: m.pixels.clone() }
         } else {
             downscale_gray(&m.pixels, sw, sh, tw, th, resizer)?
         }
     } else {
         let rgba = rgb_to_rgba(&m.pixels, sw, sh);
         if tw == sw && th == sh {
-            DecodedImage { w: sw, h: sh, src_w: sw, src_h: sh, gray: false, path: ResizePath::None, color_detection: ColorDetectionOutcome::NotRun, pixels: rgba }
+            DecodedImage { w: sw, h: sh, src_w: sw, src_h: sh, gray: false, path: ResizePath::None, color_detection: ColorDetectionOutcome::NotRun, levels: None, pixels: rgba }
         } else {
             downscale_color(&rgba, sw, sh, tw, th, resizer)?
         }
     };
     img.src_w = m.src_w;
     img.src_h = m.src_h;
+    img.color_detection = m.color_detection;
+    img.levels = m.levels;
     let s = m.scale.min(u8::MAX as u32) as u8;
     // The path names the final resize: a transparent gray page takes the color one.
     img.path = if m.gray && !m.alpha { ResizePath::SrGray(s) } else { ResizePath::SrColor(s) };
@@ -830,7 +845,7 @@ fn decode_and_downscale_lq(
     let (tw, th) = target_dims(w, h, target_h);
     check_fits(tw, th)?;
     let mut img = if tw == w && th == h {
-        DecodedImage { w, h, src_w: w, src_h: h, gray: gray_by_channels, path: ResizePath::None, color_detection: ColorDetectionOutcome::NotRun, pixels: full }
+        DecodedImage { w, h, src_w: w, src_h: h, gray: gray_by_channels, path: ResizePath::None, color_detection: ColorDetectionOutcome::NotRun, levels: None, pixels: full }
     } else if gray_by_channels {
         downscale_gray_fast(&full, w, h, tw, th, resizer)?
     } else {
@@ -871,7 +886,7 @@ fn downscale_rgba_frame(
         if !opaque {
             premultiply_alpha(&mut rgba);
         }
-        return Ok(DecodedImage { w, h, src_w: w, src_h: h, gray: false, path: ResizePath::None, color_detection: ColorDetectionOutcome::NotRun, pixels: rgba });
+        return Ok(DecodedImage { w, h, src_w: w, src_h: h, gray: false, path: ResizePath::None, color_detection: ColorDetectionOutcome::NotRun, levels: None, pixels: rgba });
     }
     if opaque {
         downscale_color(&rgba, w, h, tw, th, resizer)
@@ -941,7 +956,7 @@ fn decode_ico(bytes: &[u8]) -> Result<Vec<DecodedImage>, String> {
         if !is_opaque(&pixels) {
             premultiply_alpha(&mut pixels);
         }
-        out.push(DecodedImage { w, h, src_w: w, src_h: h, gray: false, path: ResizePath::None, color_detection: ColorDetectionOutcome::NotRun, pixels });
+        out.push(DecodedImage { w, h, src_w: w, src_h: h, gray: false, path: ResizePath::None, color_detection: ColorDetectionOutcome::NotRun, levels: None, pixels });
     }
     if out.is_empty() {
         return Err("ico: no entries".into());
@@ -1362,7 +1377,8 @@ mod tests {
                 src_h: h,
                 gray: false,
                 alpha: true,
-                levels: false,
+                levels: None,
+                color_detection: ColorDetectionOutcome::NotRun,
                 pixels: rgba.clone(),
             };
             check(&sr_from_master(&master, th, &mut resizer).unwrap(), "sr");
@@ -1429,6 +1445,19 @@ mod tests {
         decode_sr(bytes, target_h, up, &|| false, options, &mut Resizer::new()).unwrap()
     }
 
+    /// A page shown smaller than its file is skipped unless `sr_downscaled`; then the model's
+    /// output is brought down to the shown size, and the page keeps its detection outcome.
+    #[test]
+    fn sr_downscaled_upscales_then_shrinks_and_keeps_detection() {
+        let bytes = png_bytes(40, 60, png::ColorType::Grayscale, &[200; 40 * 60]);
+        let up = FakeUpscaler::new(2);
+        assert!(matches!(sr_with(&bytes, 30, &up, DecodeOptions::default()), SrDecode::Skipped(SrSkip::NotNeeded)));
+        let on = DecodeOptions { sr_downscaled: true, ..Default::default() };
+        let SrDecode::Page(img, m) = sr_with(&bytes, 30, &up, on) else { panic!("upscales") };
+        assert_eq!((m.src_h, m.scale, img.h), (60, 2, 30));
+        assert_eq!(img.color_detection, ColorDetectionOutcome::SourceGray);
+    }
+
     /// Auto levels: the model gets a faded gray page stretched to black ink and
     /// white paper (opaque, and transparent, where the alpha is left alone);
     /// colour pages and a setting that is off go in as they are.
@@ -1440,18 +1469,18 @@ mod tests {
         let bytes = png_bytes(40, 60, png::ColorType::Grayscale, &gray);
         let up = FakeUpscaler::new(1);
         let SrDecode::Page(_, m) = sr_with(&bytes, 120, &up, on) else { panic!("upscales") };
-        assert!(m.levels && m.gray);
+        assert!(m.levels.is_some() && m.gray);
         assert_eq!(m.pixels.iter().min(), Some(&0));
         assert!(m.pixels.iter().max() > Some(&230), "paper is lifted (white level stays 255)");
         // Off: untouched.
         let SrDecode::Page(_, m) = sr_with(&bytes, 120, &up, DecodeOptions::default()) else { panic!("upscales") };
-        assert!(!m.levels);
+        assert!(m.levels.is_none());
         assert_eq!((m.pixels.iter().min(), m.pixels.iter().max()), (Some(&40), Some(&230)));
         // Transparent gray: the luma is levelled, the alpha kept.
         let la: Vec<u8> = gray.iter().enumerate().flat_map(|(i, &y)| [y, y, y, if i % 2 == 0 { 255 } else { 128 }]).collect();
         let bytes = png_bytes(40, 60, png::ColorType::Rgba, &la);
         let SrDecode::Page(_, m) = sr_with(&bytes, 120, &up, on) else { panic!("upscales") };
-        assert!(m.levels && m.gray && m.alpha);
+        assert!(m.levels.is_some() && m.gray && m.alpha);
         let alphas: std::collections::BTreeSet<u8> = m.pixels.as_chunks::<2>().0.iter().map(|p| p[1]).collect();
         assert_eq!(alphas.into_iter().collect::<Vec<_>>(), [128, 255]);
         let opaque_luma: std::collections::BTreeSet<u8> =
@@ -1463,7 +1492,7 @@ mod tests {
         let rgb: Vec<u8> = (0..40 * 60).flat_map(|i| [(i % 200) as u8 + 40, 10, 230]).collect();
         let bytes = png_bytes(40, 60, png::ColorType::Rgb, &rgb);
         let SrDecode::Page(_, m) = sr_with(&bytes, 120, &up, on) else { panic!("upscales") };
-        assert!(!m.levels && !m.gray);
+        assert!(m.levels.is_none() && !m.gray);
     }
 
     /// The same levels in ordinary reading, after the colour decision: a stored-gray page, and

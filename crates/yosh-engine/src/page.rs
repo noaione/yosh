@@ -188,6 +188,8 @@ pub struct PageTexture {
     pub path: ResizePath,
     /// Color classifier result retained for image info overlays.
     pub color_detection: ColorDetectionOutcome,
+    /// The autolevel curve applied to this page, if any (info overlay).
+    pub levels: Option<crate::sr::levels::Levels>,
     /// Decode target height this page was produced for (the `target_h` the pool
     /// used). Lets the cache detect pages decoded at a stale resolution after a
     /// zoom/resize and re-decode them in place without blanking the display.
@@ -279,6 +281,7 @@ impl PageTexture {
             gray,
             path: _,
             color_detection: _,
+            levels: _,
             target_h: _,
             lq: _,
             sr: _,
@@ -451,6 +454,7 @@ impl PagePipeline {
             gray: img.gray,
             path: img.path,
             color_detection: img.color_detection,
+            levels: img.levels,
             target_h,
             lq: false,
             sr: false,

@@ -56,6 +56,7 @@ pub enum Action {
     TogglePageTransition,
     ToggleStretch,
     ToggleUpscale,
+    ToggleAutoLevels,
     ToggleSpineShadow,
     ToggleAnimBar,
     PrevVolume,
@@ -114,6 +115,7 @@ impl Category {
                 ToggleSpreadOffset,
                 ToggleStretch,
                 ToggleUpscale,
+                ToggleAutoLevels,
                 ToggleSpineShadow,
                 ToggleSeekbar,
                 TogglePageJump,
@@ -129,7 +131,7 @@ impl Category {
 
 impl Action {
     /// Every action, for iteration (the map is keyed by `Action`).
-    pub const ALL: [Action; 33] = [
+    pub const ALL: [Action; 34] = [
         Action::Forward,
         Action::Backward,
         Action::Left,
@@ -156,6 +158,7 @@ impl Action {
         Action::TogglePageTransition,
         Action::ToggleStretch,
         Action::ToggleUpscale,
+        Action::ToggleAutoLevels,
         Action::ToggleSpineShadow,
         Action::ToggleAnimBar,
         Action::PrevVolume,
@@ -194,6 +197,7 @@ impl Action {
             Action::TogglePageTransition => "toggle_page_transition",
             Action::ToggleStretch => "toggle_stretch",
             Action::ToggleUpscale => "toggle_upscale",
+            Action::ToggleAutoLevels => "toggle_auto_levels",
             Action::ToggleSpineShadow => "toggle_spine_shadow",
             Action::ToggleAnimBar => "toggle_anim_bar",
             Action::PrevVolume => "prev_volume",
@@ -240,6 +244,7 @@ impl Action {
             Action::ShowInExplorer => 30,
             Action::Quit => 31,
             Action::ToggleUpscale => 32,
+            Action::ToggleAutoLevels => 33,
         };
         tr().hotkeys.actions[index]
     }
@@ -580,6 +585,7 @@ fn default_bindings(action: Action) -> Vec<KeyBinding> {
         Action::TogglePageTransition => vec![b(KeyT)],
         Action::ToggleStretch => vec![b(KeyZ)],
         Action::ToggleUpscale => vec![b(KeyU)],
+        Action::ToggleAutoLevels => vec![b(KeyL)],
         Action::ToggleSpineShadow => vec![b(KeyV)],
         Action::ToggleAnimBar => vec![b(KeyG)],
         Action::PrevVolume => vec![b(BracketLeft)],
@@ -652,6 +658,7 @@ mod tests {
             (KeyCode::KeyT, Action::TogglePageTransition),
             (KeyCode::KeyZ, Action::ToggleStretch),
             (KeyCode::KeyU, Action::ToggleUpscale),
+            (KeyCode::KeyL, Action::ToggleAutoLevels),
             (KeyCode::KeyV, Action::ToggleSpineShadow),
             (KeyCode::KeyG, Action::ToggleAnimBar),
             (KeyCode::KeyE, Action::ShowInExplorer),

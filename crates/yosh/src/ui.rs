@@ -257,6 +257,8 @@ pub struct UiState {
     /// Auto levels setting: mirrored from the shell; request to change it.
     pub auto_levels: bool,
     pub req_set_auto_levels: Option<bool>,
+    pub sr_downscaled: bool,
+    pub req_set_sr_downscaled: Option<bool>,
     /// The autolevel's parameters, mirrored; a request to change them.
     pub levels: yosh_engine::sr::levels::LevelsOptions,
     pub req_set_levels: Option<yosh_engine::sr::levels::LevelsOptions>,
@@ -1029,37 +1031,6 @@ pub fn chrome(
                                     );
                                     ui.end_row();
                                 }
-                                if !st.resize_path.is_empty() {
-                                    ui.label(
-                                        egui::RichText::new(tr().info_resize)
-                                            .color(egui::Color32::from_gray(150)),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(&st.resize_path)
-                                            .color(egui::Color32::WHITE)
-                                            .monospace(),
-                                    );
-                                    ui.end_row();
-                                }
-                                if !st.sr_model.is_empty() {
-                                    ui.label(
-                                        egui::RichText::new(tr().info_ai_model)
-                                            .color(egui::Color32::from_gray(150)),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(&st.sr_model)
-                                            .color(egui::Color32::WHITE)
-                                            .monospace(),
-                                    );
-                                    ui.end_row();
-                                } else if let Some(why) = sr_skip_reason(st) {
-                                    ui.label(
-                                        egui::RichText::new(tr().info_ai_model)
-                                            .color(egui::Color32::from_gray(150)),
-                                    );
-                                    ui.label(egui::RichText::new(why).color(egui::Color32::from_gray(190)));
-                                    ui.end_row();
-                                }
                             });
                     });
             });
@@ -1678,6 +1649,9 @@ fn settings_window(ctx: &egui::Context, st: &mut UiState) {
                     }
                 }
                 if st.upscale {
+                    if ui.checkbox(&mut st.sr_downscaled.clone(), t.sr_downscaled).on_hover_text(t.sr_downscaled_hint).clicked() {
+                        st.req_set_sr_downscaled = Some(!st.sr_downscaled);
+                    }
                     profile_row(ui, st);
                 }
                 if st.upscale && !st.upscale_status.is_empty() {
@@ -1871,12 +1845,12 @@ fn profile_row(ui: &mut egui::Ui, st: &mut UiState) {
 /// Why AI upscaling left the page in view as it is, for the info overlay's
 /// "AI model" row: only where something stopped it (not when the page doesn't
 /// need it, or upscaling is off or still working).
-fn sr_skip_reason(st: &UiState) -> Option<String> {
+pub fn sr_skip_text(book_on: bool, state: Option<&SrViewState>) -> Option<String> {
     let t = tr();
-    if !st.sr_book_on {
+    if !book_on {
         return None;
     }
-    match st.sr_state.as_ref()? {
+    match state? {
         SrViewState::Unsupported => Some(t.sr_unsupported.into()),
         SrViewState::NoModel => Some(t.sr_no_model.into()),
         SrViewState::Failed(e) => Some((t.sr_failed)(e)),
@@ -2211,6 +2185,13 @@ fn onboarding(ui: &mut egui::Ui, st: &mut UiState) {
         {
             st.pending_open = Some(p);
         }
+        if ui.add(egui::Button::new(egui::RichText::new(tr().komga.tab_komga).size(18.0))).clicked() {
+            if st.komga_available {
+                st.req_library_source = Some(LibrarySource::Komga);
+            } else {
+                st.komga.open = true;
+            }
+        }
         ui.add_space(2.0);
         ui.label(
             egui::RichText::new(tr().press_f1)
@@ -2256,6 +2237,10 @@ fn library_sections(ui: &mut egui::Ui, st: &mut UiState, lib: &Library, libctx: 
     // (no Rescan header, nothing to scan). Use the mirrored flag, not `lib.root`,
     // which is None mid-first-scan right after a folder is picked.
     if !st.has_library_root {
+        // Komga needs no local folder: keep its tab reachable from here.
+        if st.komga_available {
+            ui.horizontal(|ui| source_tabs(ui, st));
+        }
         onboarding(ui, st);
         return;
     }

@@ -1961,6 +1961,10 @@ impl State {
             }
             Action::ToggleStretch => self.toggle_stretch(),
             Action::ToggleUpscale => self.toggle_upscale(),
+            Action::ToggleAutoLevels => {
+                self.set_auto_levels(!self.settings.auto_levels);
+                self.toast(if self.settings.auto_levels { tr().toast_autolevels_on } else { tr().toast_autolevels_off });
+            }
             Action::ToggleSpineShadow => {
                 self.settings.spine_shadow_enabled = !self.settings.spine_shadow_enabled;
                 self.reader.spine_strength = effective_spine(&self.settings);
@@ -2065,6 +2069,15 @@ impl State {
 
     /// Per-book AI-upscale switch (key `U`). Remembered per volume; switching off
     /// reverts the upscaled pages to plain decodes in place.
+    /// Switch auto levels on/off (setting, key `L`): decoded pages are re-made under the new policy.
+    fn set_auto_levels(&mut self, on: bool) {
+        self.settings.auto_levels = on;
+        self.reader.set_decode_options(self.decode_options());
+        self.start_levels_scan();
+        self.info_for = None;
+        config::save(&self.settings);
+    }
+
     fn toggle_upscale(&mut self) {
         if self.reader.upscaler.is_none() {
             self.toast(tr().toast_upscale_unavailable);
@@ -2858,6 +2871,7 @@ impl State {
     fn decode_options(&self) -> DecodeOptions {
         DecodeOptions {
             auto_levels: self.settings.auto_levels,
+            sr_downscaled: self.settings.sr_downscaled,
             levels: yosh_engine::sr::levels::LevelsOptions { book_black: self.book_black, ..self.settings.levels },
             ..effective_decode_options(self.settings.color_detection, self.settings.perf, self.on_battery)
         }
@@ -3973,63 +3987,39 @@ impl State {
         } else {
             "—"
         };
+        let page = self.reader.cache.get(index);
+        let levels = page.and_then(|p| p.levels).map(|l| format!("{} – {} · γ {:.2}", l.black, l.white, l.gamma));
+        let resize = Some(self.reader.page_resize_path_label(index)).filter(|s| !s.is_empty());
+        // The model that made this page, or why AI upscaling left it be (only where
+        // something stopped it — not when it isn't needed, or is off or still working).
+        let ai = page.and_then(|p| p.sr_model.as_deref().map(str::to_string)).or_else(|| {
+            let state = self.reader.sr_page_state(index);
+            crate::ui::sr_skip_text(self.reader.sr_enabled() && self.reader.sr_active(), state.as_ref())
+        });
 
         vec![
-            (
-                t.info_lq_tier.to_string(),
-                Some(format!(
-                    "{}/{} · {}",
-                    self.reader.lq_cache.len(),
-                    len,
-                    showing
-                )),
-            ),
-            (
-                t.info_detection.to_string(),
-                Some(self.reader.page_color_detection_label(index)),
-            ),
+            (t.info_lq_tier.to_string(), Some(format!("{}/{} · {}", self.reader.lq_cache.len(), len, showing))),
+            (t.info_detection.to_string(), Some(self.reader.page_color_detection_label(index))),
+            (t.info_levels.to_string(), levels),
+            (t.info_resize.to_string(), resize),
+            (t.info_ai_model.to_string(), ai),
         ]
     }
 
-    /// Refresh decoded/live values without re-reading source bytes.
+    /// Refresh decoded/live values without re-reading source bytes: each page's block
+    /// takes the rows `page_info_live` makes for it (matched by label).
     fn refresh_page_info_live(&mut self, visible: (usize, Option<usize>)) {
-        let t = tr();
         let len = self.reader.source.as_ref().map_or(0, |src| src.len());
-        let pages = [Some(visible.0), visible.1];
-        let live: Vec<_> = pages
-            .into_iter()
-            .flatten()
-            .map(|index| {
-                (
-                    Some(format!(
-                        "{}/{} · {}",
-                        self.reader.lq_cache.len(),
-                        len,
-                        if self.reader.cache.contains(index) {
-                            t.info_hq
-                        } else if self.reader.lq_cache.contains(index) {
-                            t.info_lq_preview
-                        } else {
-                            "—"
-                        }
-                    )),
-                    Some(self.reader.page_color_detection_label(index)),
-                )
-            })
-            .collect();
+        let live: Vec<_> = [Some(visible.0), visible.1].into_iter().flatten().map(|i| self.page_info_live(i, len)).collect();
         let mut page = 0;
         for (key, value) in &mut self.ui.info {
             if key.is_empty() && value.as_deref() == Some("") {
                 page += 1;
                 continue;
             }
-            let Some((tier, detection)) = live.get(page) else {
-                break;
-            };
-            if key == t.info_lq_tier {
-                value.clone_from(tier);
-            } else if key == t.info_detection {
-                value.clone_from(detection);
+            let Some(rows) = live.get(page) else { break };
+            if let Some((_, v)) = rows.iter().find(|(k, _)| k == key) {
+                value.clone_from(v);
             }
         }
     }
@@ -4471,6 +4461,7 @@ impl State {
         };
         self.ui.color_detection = self.settings.color_detection;
         self.ui.auto_levels = self.settings.auto_levels;
+        self.ui.sr_downscaled = self.settings.sr_downscaled;
         self.ui.levels = yosh_engine::sr::levels::LevelsOptions { book_black: self.book_black, ..self.settings.levels };
         self.ui.komga_available = self.komga_client().is_some();
         self.ui.open_is_komga = self.volume_key.as_deref().is_some_and(yosh_komga::key::is_komga);
@@ -4998,9 +4989,12 @@ impl State {
             ui_acted = true;
         }
         if let Some(on) = self.ui.req_set_auto_levels.take() {
-            self.settings.auto_levels = on;
+            self.set_auto_levels(on);
+            ui_acted = true;
+        }
+        if let Some(on) = self.ui.req_set_sr_downscaled.take() {
+            self.settings.sr_downscaled = on;
             self.reader.set_decode_options(self.decode_options());
-            self.start_levels_scan();
             self.info_for = None;
             config::save(&self.settings);
             ui_acted = true;

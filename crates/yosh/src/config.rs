@@ -145,6 +145,8 @@ pub struct Settings {
     /// Auto-adjust the levels of gray pages (nimages' autolevel), after colour detection; for normal
     /// reading and AI upscaling alike. Off by default.
     pub auto_levels: bool,
+    /// AI-upscale pages shown smaller than their file too (then downscale the model's output).
+    pub sr_downscaled: bool,
     /// The autolevel's parameters (every nimages `PeakStats` / `Levels` option).
     pub levels: yosh_engine::sr::levels::LevelsOptions,
     /// Last library root folder (browse grid).
@@ -252,6 +254,7 @@ impl Default for Settings {
             gpu: false,
             color_detection: ColorDetectionPref::Traditional,
             auto_levels: false,
+            sr_downscaled: false,
             levels: Default::default(),
             library_root: None,
             recents: Vec::new(),

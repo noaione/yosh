@@ -1067,7 +1067,7 @@ impl Reader {
     /// `want` (`Some(true)`: re-run it), or none (`None`: back to a plain decode).
     fn sr_model_moved(&self, p: &PageTexture, want: u32) -> Option<bool> {
         let up = self.upscaler.as_ref()?;
-        let scale = want as f32 / p.src_h.max(1) as f32;
+        let scale = (want as f32 / p.src_h.max(1) as f32).max(1.0);
         let now = up.model_for(p.src_h, p.gray, scale)?;
         Some(p.sr_model.as_deref() != Some(&*now))
     }
@@ -1143,15 +1143,21 @@ impl Reader {
 
     /// Whether the SR lane should produce page `i` at `want`: a still
     /// shown above its source size, not already skipped at this target.
+    /// Whether a page shown `want` px tall is worth upscaling: above its file's height, or
+    /// at any size when `DecodeOptions::sr_downscaled` is on.
+    fn sr_applies(&self, want: u32, src_h: u32) -> bool {
+        want > src_h || self.decode_options.sr_downscaled
+    }
+
     fn sr_wants(&self, i: usize, p: &PageTexture, want: u32, sr_active: bool) -> bool {
         sr_active
             && !p.lq
             && p.frame_count() == 1
-            && want > p.src_h
+            && self.sr_applies(want, p.src_h)
             && self.sr_skip.get(&i).map(|(t, _)| *t) != Some(want)
     }
 
-    fn sr_page_state(&self, i: usize) -> Option<SrViewState> {
+    pub fn sr_page_state(&self, i: usize) -> Option<SrViewState> {
         let p = self.cache.get(i)?;
         let want = self.page_target_h(i);
         // Already showing an upscaled image. A size change (zoom, resize) only
@@ -1161,7 +1167,7 @@ impl Reader {
         if p.sr && (p.target_h == want || self.sr_wants(i, p, want, true)) {
             return Some(SrViewState::Done);
         }
-        if want <= p.src_h {
+        if !self.sr_applies(want, p.src_h) {
             return Some(SrViewState::NotNeeded);
         }
         if p.frame_count() != 1 {
@@ -2310,7 +2316,7 @@ impl Reader {
                         // in place (the upscaled texture shows until it lands).
                         // So are pages whose rule now names no model (a profile switch).
                         let sr_revert = p.sr
-                            && (!sr_active || (want > p.src_h && self.sr_model_moved(p, want).is_none()));
+                            && (!sr_active || (self.sr_applies(want, p.src_h) && self.sr_model_moved(p, want).is_none()));
                         // An upscaled page whose size changed is refreshed by the SR
                         // lane (from its kept model output when it can) — not by a
                         // plain decode first, which would flash it soft. Falls back
@@ -3538,6 +3544,7 @@ mod tests {
                 gray: true,
                 path: crate::decode::ResizePath::GrayLinear,
                 color_detection: crate::decode::ColorDetectionOutcome::NotRun,
+                levels: None,
                 pixels: vec![0; 4],
             };
             let mut p = crate::page::PagePipeline::upload(&r.device, &r.queue, &img, &r.tex_pool, th);

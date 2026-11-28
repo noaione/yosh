@@ -757,8 +757,8 @@ impl DecodePool {
                     // A kept output from the model the rules still pick at this size
                     // only needs re-sizing: no read, no decode, no inference.
                     let kept = masters.lock().unwrap_or_else(|e| e.into_inner()).get(index).filter(|m| {
-                        let scale = th as f32 / m.src_h as f32;
-                        th > m.src_h
+                        let scale = (th as f32 / m.src_h as f32).max(1.0);
+                        (th > m.src_h || options.sr_downscaled)
                             && up.model_for(m.src_h, m.gray, scale).as_deref() == Some(&*m.model)
                     });
                     let reused = kept.is_some();
@@ -1331,7 +1331,8 @@ mod tests {
             src_h: 1,
             gray: true,
             alpha: false,
-            levels: false,
+            levels: None,
+            color_detection: crate::decode::ColorDetectionOutcome::NotRun,
             pixels: vec![0; bytes],
         })
     }
