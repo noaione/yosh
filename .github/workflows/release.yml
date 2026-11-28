@@ -161,7 +161,10 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           brew install dav1d pkg-config
-          echo "PKG_CONFIG_PATH=$(brew --prefix dav1d)/lib/pkgconfig" >> "$GITHUB_ENV"
+          # The versioned Cellar path, not the stable `opt` symlink: the cached build script
+          # output bakes the link search path in, so when brew moves to a new dav1d the value
+          # must change too (it re-runs the script) or the link fails with "library 'dav1d' not found".
+          echo "PKG_CONFIG_PATH=$(realpath "$(brew --prefix dav1d)")/lib/pkgconfig" >> "$GITHUB_ENV"
           echo "SYSTEM_DEPS_DAV1D_LINK=static" >> "$GITHUB_ENV"
 
       # Embeds the OGSOV/OGSOX models when the MANGACOLOR_WEIGHTS_URL secret exists;
