@@ -2177,6 +2177,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
+name = "komga-api"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
 name = "kqueue"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5598,6 +5607,7 @@ dependencies = [
  "winit",
  "winresource",
  "yosh-engine",
+ "yosh-komga",
  "zip",
 ]
 
@@ -5659,6 +5669,16 @@ dependencies = [
  "wpd",
  "zip",
  "zune-jpeg",
+]
+
+[[package]]
+name = "yosh-komga"
+version = "0.1.0"
+dependencies = [
+ "komga-api",
+ "serde",
+ "serde_json",
+ "yosh-image",
 ]
 
 [[package]]

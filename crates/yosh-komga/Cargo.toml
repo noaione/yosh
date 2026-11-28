@@ -1,0 +1,11 @@
+[package]
+name = "yosh-komga"
+version = "0.1.0"
+edition = "2024"
+description = "Komga as a yosh page source: KomgaSource, the komga.json config, volume keys and the library catalog"
+
+[dependencies]
+komga-api = { path = "../komga-api" }
+yosh-image = { path = "../yosh-image", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

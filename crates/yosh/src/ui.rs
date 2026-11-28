@@ -48,8 +48,18 @@ pub struct StorageView {
     pub enabled: bool,
 }
 
+/// Which library the library view shows: the scanned local folder or the Komga server.
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LibrarySource {
+    #[default]
+    Local,
+    Komga,
+}
+
 #[derive(Default)]
 pub struct UiState {
+    /// Komga connection window + form (see `komga.rs`).
+    pub komga: crate::komga::KomgaUi,
     /// Path the user requested to open this frame (consumed by the app).
     pub pending_open: Option<PathBuf>,
     /// Library root the user requested to open/scan this frame.
@@ -143,6 +153,25 @@ pub struct UiState {
     /// Whether a library root is configured (a grid is reachable). Drives the
     /// onboarding card's primary CTA; set by the app each frame.
     pub has_library_root: bool,
+    /// Komga is set up and enabled: the library header offers the Local / Komga switch.
+    pub komga_available: bool,
+    /// The open book is a Komga book (the top bar offers "Series").
+    pub open_is_komga: bool,
+    /// Request: back to the open Komga book's series page.
+    pub req_komga_series: bool,
+    /// Mirrored from the shell each frame.
+    pub library_source: LibrarySource,
+    /// Request: show this library source.
+    pub req_library_source: Option<LibrarySource>,
+    /// Request: go to this Komga view (breadcrumb, page, search).
+    pub komga_goto: Option<yosh_komga::browse::Nav>,
+    /// The Komga series search box's text.
+    pub komga_search: String,
+    /// The series summary is expanded past its first few lines.
+    pub komga_summary_open: bool,
+    /// Bumped whenever a new library view is set, so a Komga view's scroll areas start at
+    /// the top instead of inheriting the previous view's offset.
+    pub library_serial: u64,
 
     // Requests raised by clicks, consumed by the app after the frame.
     pub req_toggle_dir: bool,
@@ -738,6 +767,9 @@ pub fn chrome(
             if st.reader_open && !library_view && ui.button(tr().library).clicked() {
                 st.req_toggle_library = true;
             }
+            if st.reader_open && !library_view && st.open_is_komga && ui.button("Series").on_hover_text("Back to this book's series page (E)").clicked() {
+                st.req_komga_series = true;
+            }
             ui.separator();
             // Frequently-changed, per-book view controls keep quick top-bar buttons;
             // set-and-forget options (theme / resume / page-turn / …) live behind ⚙ Settings.
@@ -925,6 +957,7 @@ pub fn chrome(
     settings_window(ctx, st);
     crate::profile_editor::show(ctx, st);
     hotkeys_window(ctx, st);
+    st.komga.show(ctx);
     page_jump_window(ctx, st);
 
     if st.info_open && !library_view && !st.info.is_empty() {
@@ -1233,13 +1266,18 @@ fn settings_window(ctx: &egui::Context, st: &mut UiState) {
     }
     let mut open = true;
     let t = tr();
+    let max_h = (ctx.content_rect().height() - 80.0).max(200.0);
     // Fixed id: egui keys a window by its title, which changes with the language.
     egui::Window::new(t.settings)
         .id(egui::Id::new("settings_window"))
         .collapsible(false)
         .resizable(false)
         .open(&mut open)
+        .max_height(max_h)
         .show(ctx, |ui| {
+          // The panel keeps growing (AI upscaling, hotkeys, Komga…): scroll it instead of
+          // letting it run off the bottom of the window.
+          egui::ScrollArea::vertical().auto_shrink([true, true]).show(ui, |ui| {
             // Settings is a control surface, not copyable document text. Leaving
             // label selection on here lets a drag keep a text-selection highlight
             // alive across the panel; option buttons still show their active value.
@@ -1525,6 +1563,9 @@ fn settings_window(ctx: &egui::Context, st: &mut UiState) {
             });
 
             ui.separator();
+            if ui.button("Komga server…").clicked() {
+                st.komga.open = true;
+            }
             if ui
                 .button(tr().hotkeys.configure_button)
                 .on_hover_text(tr().hotkeys.configure_hint)
@@ -1663,6 +1704,7 @@ fn settings_window(ctx: &egui::Context, st: &mut UiState) {
             if let Some(sv) = st.storage.clone() {
                 storage_row(ui, st, &sv);
             }
+          });
         });
     st.settings_open = open;
 }
@@ -2144,6 +2186,10 @@ const RECENTS_SHELF: usize = 12;
 /// a horizontal, scrollbar/drag-scrollable row of cover thumbnails with read-state
 /// visuals (faded "finished" covers, an in-progress bar, the open volume's stroke).
 fn library_sections(ui: &mut egui::Ui, st: &mut UiState, lib: &Library, libctx: &LibCtx) {
+    if st.library_source == LibrarySource::Komga {
+        library_komga(ui, st, lib, libctx);
+        return;
+    }
     // No library folder configured yet → this home view IS the first-run onboarding
     // (no Rescan header, nothing to scan). Use the mirrored flag, not `lib.root`,
     // which is None mid-first-scan right after a folder is picked.
@@ -2181,6 +2227,7 @@ fn library_sections(ui: &mut egui::Ui, st: &mut UiState, lib: &Library, libctx: 
         {
             st.pending_library = Some(p);
         }
+        source_tabs(ui, st);
         if let Some(root) = &lib.root {
             ui.label(egui::RichText::new(root.to_string_lossy()).weak());
         }
@@ -2193,6 +2240,8 @@ fn library_sections(ui: &mut egui::Ui, st: &mut UiState, lib: &Library, libctx: 
             if st.scanning {
                 ui.add(egui::Spinner::new());
                 ui.label(tr().scanning_library);
+            } else if let Some(err) = &lib.error {
+                ui.colored_label(egui::Color32::from_rgb(0xe5, 0x39, 0x35), err);
             } else {
                 ui.label(tr().no_comics_found);
             }
@@ -2295,6 +2344,234 @@ fn library_sections(ui: &mut egui::Ui, st: &mut UiState, lib: &Library, libctx: 
     });
 }
 
+/// The Local / Komga switch in the library header (only when Komga is set up).
+fn source_tabs(ui: &mut egui::Ui, st: &mut UiState) {
+    if !st.komga_available {
+        return;
+    }
+    for (source, label) in [(LibrarySource::Local, "Local"), (LibrarySource::Komga, "Komga")] {
+        if ui.selectable_label(st.library_source == source, label).clicked() && st.library_source != source {
+            st.req_library_source = Some(source);
+        }
+    }
+    ui.separator();
+}
+
+/// The Komga browser, laid out like its web UI: a breadcrumb (Komga › library › series);
+/// a library page with RECOMMENDED (shelves of recent / in-progress cards) and SERIES
+/// (a paginated, searchable grid) tabs; and a series page with its details above its
+/// books. Cards are the library's volumes; opening one navigates (library, series) or
+/// reads (book) in `app.rs::open`. See `Library::from_komga` for how `lib.series` is laid
+/// out per view.
+fn library_komga(ui: &mut egui::Ui, st: &mut UiState, lib: &Library, libctx: &LibCtx) {
+    use yosh_komga::browse::{LibTab, Nav};
+    ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+    ui.spacing_mut().scroll.fade.strength = 0.0;
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        source_tabs(ui, st);
+        if ui.button(tr().rescan).on_hover_text(tr().rescan_tip).clicked() {
+            st.rescan = true;
+        }
+        if let Some(view) = &lib.komga {
+            let crumbs = view.nav.crumbs();
+            let last = crumbs.len() - 1;
+            for (i, (label, target)) in crumbs.into_iter().enumerate() {
+                if i > 0 {
+                    ui.label(egui::RichText::new("›").weak());
+                }
+                if i == last {
+                    ui.label(egui::RichText::new(label).strong());
+                } else if ui.link(label).clicked() {
+                    st.komga_goto = Some(target);
+                }
+            }
+        }
+    });
+
+    // A library page: the tab row, and the Series tab's search box + pager.
+    if let Some(view) = &lib.komga
+        && let Nav::Library { tab, .. } = &view.nav
+    {
+        ui.horizontal(|ui| {
+            for (t, label) in [(LibTab::Recommended, "RECOMMENDED"), (LibTab::Series, "SERIES")] {
+                if ui.selectable_label(*tab == t, egui::RichText::new(label).strong()).clicked() && *tab != t {
+                    st.komga_goto = Some(view.nav.with_tab(t));
+                }
+            }
+        });
+        if *tab == LibTab::Series {
+            ui.horizontal(|ui| {
+                let edit = ui.add(egui::TextEdit::singleline(&mut st.komga_search).hint_text("Search series").desired_width(220.0));
+                let submit = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if (ui.button("Search").clicked() || submit) && !st.scanning {
+                    st.komga_goto = Some(view.nav.with_search(&st.komga_search));
+                }
+                ui.separator();
+                if ui.add_enabled(view.page > 0 && !st.scanning, egui::Button::new("◀")).clicked() {
+                    st.komga_goto = Some(view.nav.with_page(view.page - 1));
+                }
+                ui.label(format!("Page {} of {}", view.page + 1, view.pages));
+                if ui.add_enabled(view.page + 1 < view.pages && !st.scanning, egui::Button::new("▶")).clicked() {
+                    st.komga_goto = Some(view.nav.with_page(view.page + 1));
+                }
+                ui.label(egui::RichText::new(format!("{} series", view.total)).weak());
+            });
+        }
+    }
+    ui.separator();
+
+    if lib.series.iter().all(|s| s.volumes.is_empty()) {
+        ui.add_space(40.0);
+        ui.vertical_centered(|ui| {
+            if st.scanning {
+                ui.add(egui::Spinner::new());
+                ui.label("Loading…");
+            } else if let Some(err) = &lib.error {
+                ui.colored_label(egui::Color32::from_rgb(0xe5, 0x39, 0x35), err);
+            } else {
+                ui.label("Nothing here.");
+            }
+        });
+        return;
+    }
+
+    let nav = lib.komga.as_ref().map(|v| &v.nav);
+    egui::ScrollArea::vertical().id_salt(("komga_view", st.library_serial)).auto_shrink([false, false]).show(ui, |ui| match nav {
+        // Recommended: one horizontal shelf per section.
+        Some(Nav::Library { tab: LibTab::Recommended, .. }) => {
+            for (i, shelf) in lib.series.iter().enumerate() {
+                ui.label(egui::RichText::new(&shelf.name).size(18.0).strong());
+                ui.add_space(4.0);
+                let rect = ui.available_rect_before_wrap();
+                if ui.is_rect_visible(rect) {
+                    st.visible_covers.extend(shelf.volumes.iter().map(|v| v.path.clone()));
+                }
+                egui::ScrollArea::horizontal()
+                    .id_salt(("komga_shelf", st.library_serial, i))
+                    .scroll_source(egui::scroll_area::ScrollSource {
+                        scroll_bar: true,
+                        drag: egui::scroll_area::DragScroll::Always,
+                        mouse_wheel: false,
+                    })
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            for v in &shelf.volumes {
+                                komga_card(ui, st, v, libctx);
+                            }
+                        });
+                    });
+                ui.add_space(14.0);
+            }
+        }
+        // A series: details, then its books.
+        Some(Nav::Series { .. }) => {
+            if let (Some(info), Some(header)) = (lib.komga.as_ref().and_then(|v| v.info.as_ref()), lib.series.first().and_then(|s| s.volumes.first())) {
+                series_header(ui, st, info, header);
+                ui.add_space(8.0);
+                ui.separator();
+            }
+            komga_grid(ui, st, lib.series.get(1).map(|s| s.volumes.as_slice()).unwrap_or_default(), libctx);
+        }
+        // Library list / a library's Series tab: one grid.
+        _ => komga_grid(ui, st, lib.series.first().map(|s| s.volumes.as_slice()).unwrap_or_default(), libctx),
+    });
+}
+
+/// One Komga card (cover + caption), with the read state the local progress map has.
+fn komga_card(ui: &mut egui::Ui, st: &mut UiState, v: &crate::library::Volume, libctx: &LibCtx) -> egui::Rect {
+    let key = v.path.to_string_lossy();
+    let state = vol_state(libctx.progress, libctx.last_pages, key.as_ref());
+    let is_current = libctx.current_key == Some(key.as_ref());
+    volume_cell(ui, st, &v.caption, &v.name, v.path.clone(), v.thumb, state, is_current)
+}
+
+/// Cards wrapped across the width; only the ones on screen fetch their cover.
+fn komga_grid(ui: &mut egui::Ui, st: &mut UiState, volumes: &[crate::library::Volume], libctx: &LibCtx) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(12.0, 8.0);
+        for v in volumes {
+            let rect = komga_card(ui, st, v, libctx);
+            if ui.is_rect_visible(rect) {
+                st.visible_covers.push(v.path.clone());
+            }
+        }
+    });
+}
+
+/// A series page's top: the cover on the left; title, facts, people, genres/tags and the
+/// summary on the right (like the web UI's series page).
+fn series_header(ui: &mut egui::Ui, st: &mut UiState, info: &yosh_komga::browse::SeriesInfo, cover: &crate::library::Volume) {
+    st.visible_covers.push(cover.path.clone());
+    ui.horizontal_top(|ui| {
+        match cover.thumb {
+            Some(tid) => {
+                ui.add(egui::Image::new(egui::load::SizedTexture::new(tid, egui::vec2(CELL_W, COVER_H))));
+            }
+            None => {
+                ui.add_sized([CELL_W, COVER_H], egui::Label::new(egui::RichText::new("…").size(24.0).weak()));
+            }
+        }
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+            ui.label(egui::RichText::new(&info.title).size(26.0).strong());
+            let mut facts: Vec<String> = Vec::new();
+            facts.push(info.status.clone());
+            facts.push(info.publisher.clone());
+            facts.push(info.age_rating.map(|a| format!("{a}+")).unwrap_or_default());
+            facts.push(info.language.to_uppercase());
+            facts.push(info.reading_direction.clone());
+            facts.push(match info.book_count {
+                0 => String::new(),
+                1 => "1 book".to_string(),
+                n => format!("{n} books"),
+            });
+            facts.push(info.release_date.get(..4).unwrap_or_default().to_string());
+            facts.retain(|f| !f.is_empty());
+            if !facts.is_empty() {
+                ui.label(egui::RichText::new(facts.join("  ·  ")).weak());
+            }
+            if !info.authors.is_empty() {
+                ui.label(format!("By {}", info.authors.join(", ")));
+            }
+            let chips: Vec<&String> = info.genres.iter().chain(info.tags.iter()).collect();
+            if !chips.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                    for chip in chips {
+                        egui::Frame::new()
+                            .fill(ui.visuals().widgets.inactive.bg_fill)
+                            .corner_radius(10.0)
+                            .inner_margin(egui::Margin::symmetric(8, 2))
+                            .show(ui, |ui| {
+                                ui.label(egui::RichText::new(chip).small());
+                            });
+                    }
+                });
+            }
+            if !info.summary.is_empty() {
+                const COLLAPSED_ROWS: usize = 6;
+                let mut job = egui::text::LayoutJob::simple(
+                    info.summary.clone(),
+                    egui::FontId::proportional(14.0),
+                    ui.visuals().text_color(),
+                    ui.available_width().max(200.0),
+                );
+                // Whether it really takes more than the collapsed height at this width — a
+                // character count can't tell, and a "Show more" with nothing more is silly.
+                let long = ui.painter().layout_job(job.clone()).rows.len() > COLLAPSED_ROWS;
+                if long && !st.komga_summary_open {
+                    job.wrap.max_rows = COLLAPSED_ROWS;
+                }
+                ui.add(egui::Label::new(job).wrap());
+                if long && ui.link(if st.komga_summary_open { "Show less" } else { "Show more" }).clicked() {
+                    st.komga_summary_open = !st.komga_summary_open;
+                }
+            }
+        });
+    });
+}
+
 /// The "Recently read" shelf at the top of the library: the most-recently opened
 /// volumes (newest first) that still exist in the current library, drawn with the
 /// same cover cells as the series rows. Mirrors the Android library's recents row.
@@ -2374,7 +2651,7 @@ fn volume_cell(
     thumb: Option<egui::TextureId>,
     state: VolState,
     is_current: bool,
-) {
+) -> egui::Rect {
     ui.allocate_ui(egui::vec2(CELL_W, COVER_H + CAPTION_H + 8.0), |ui| {
         ui.vertical(|ui| {
             let finished = state == VolState::Finished;
@@ -2444,5 +2721,7 @@ fn volume_cell(
                 st.pending_open = Some(path);
             }
         });
-    });
+    })
+    .response
+    .rect
 }

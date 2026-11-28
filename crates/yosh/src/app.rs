@@ -369,11 +369,23 @@ struct State {
     queued_covers: std::collections::HashSet<PathBuf>,
     /// Volume location by path, rebuilt when the library is replaced, so a drained
     /// cover result maps back to its volume in O(1).
-    cover_loc: std::collections::HashMap<PathBuf, (usize, usize)>,
+    /// Every place a cover's volume appears (the same book can sit on several shelves).
+    cover_loc: std::collections::HashMap<PathBuf, Vec<(usize, usize)>>,
 
     // Auto-update: a background thread checks the latest public release on
     // launch; the UI offers a one-click in-place update.
     update_rx: Option<std::sync::mpsc::Receiver<update::Update>>,
+    /// The saved Komga connection (`komga.json`); `None`-equivalent when disabled.
+    komga_cfg: yosh_komga::config::KomgaConfig,
+    /// The client built from `komga_cfg` (shared by every Komga request).
+    komga_conn: Option<yosh_komga::api::Client>,
+    /// Which library the library view shows, and where the Komga view was last (so
+    /// switching back to it returns there).
+    library_source: crate::ui::LibrarySource,
+    komga_nav: yosh_komga::browse::Nav,
+    /// Recently fetched Komga views, so going back (breadcrumb, Series button, tabs) is
+    /// instant instead of another round of requests. Rescan bypasses it.
+    komga_cache: std::collections::HashMap<yosh_komga::browse::Nav, (Instant, yosh_komga::browse::Listing)>,
     update: Option<update::Update>,
     update_apply_rx: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
     updating: bool,
@@ -501,6 +513,42 @@ type InfoRows = (
     Vec<(usize, Vec<(String, Option<String>)>)>,
 );
 
+/// How long a fetched Komga view is reused before it's requested again.
+const KOMGA_CACHE_TTL: Duration = Duration::from_secs(120);
+
+/// How many Komga covers download at once.
+const KOMGA_COVER_WORKERS: usize = 6;
+
+/// What a cover worker needs besides its queue.
+struct CoverJob {
+    tx: std::sync::mpsc::Sender<(PathBuf, yosh_engine::decode::DecodedImage)>,
+    cache_dir: Option<PathBuf>,
+    wake: Waker,
+    komga: Option<yosh_komga::api::Client>,
+}
+
+/// Pull covers from `next` until it runs dry: load each from the disk cache or decode it
+/// from its source, and hand the result to the UI thread (send first, then wake, so the
+/// covers stream in).
+fn run_cover_worker(next: &mut dyn FnMut() -> Option<(PathBuf, VolKind)>, job: &CoverJob) {
+    let mut resizer = Resizer::new();
+    while let Some((path, kind)) = next() {
+        let img = yosh_engine::thumbcache::load_or_decode(job.cache_dir.as_deref(), &path, THUMB_H, &mut resizer, || {
+            match (kind, job.komga.as_ref()) {
+                (VolKind::Komga, Some(c)) => crate::library::komga_cover(c, &path),
+                (VolKind::Komga, None) => None,
+                _ => cover_bytes(&path, kind),
+            }
+        });
+        if let Some(img) = img {
+            if job.tx.send((path, img)).is_err() {
+                return; // receiver gone (app closing)
+            }
+            (job.wake)();
+        }
+    }
+}
+
 /// Bump `key` to the front of the most-recently-read list (newest first), drop any
 /// older duplicate, and cap the length. Generic over the key string so the resume
 /// path and the future recents shelf share one definition.
@@ -521,7 +569,17 @@ fn push_recent(settings: &mut config::Settings, key: &str) {
 /// `SevenzSource::with_start`. It is advisory: `set_source` re-resolves the real
 /// start index authoritatively at apply time, and a mismatch costs extraction
 /// order, never correctness. The random-access formats ignore it entirely.
-fn build_source(path: &Path, resume: Option<usize>) -> Built {
+fn build_source(path: &Path, resume: Option<usize>, komga: Option<&yosh_komga::api::Client>) -> Built {
+    // A Komga book (`komga://<host>/book/<id>`): fetch its page list and stream pages.
+    if let Some(key) = yosh_komga::key::parse(&path.to_string_lossy()) {
+        if key.kind != yosh_komga::key::Kind::Book {
+            return Err("not a book".into());
+        }
+        let client = komga.ok_or("Komga is not set up (Settings → Komga server…)")?;
+        return yosh_komga::KomgaSource::open(client, &key.id)
+            .map(|s| (Arc::new(s) as Arc<dyn PageSource>, path.to_path_buf(), None))
+            .map_err(|e| e.to_string());
+    }
     if path.is_dir() {
         return FolderSource::new(path)
             .map(|s| (Arc::new(s) as Arc<dyn PageSource>, path.to_path_buf(), None))
@@ -941,7 +999,7 @@ impl App {
                         .copied()
                         .filter(|&i| i > 0)
                 };
-                let _ = tx.send((1, build_source(&path, hint)));
+                let _ = tx.send((1, build_source(&path, hint, None)));
                 // Send-then-wake, as every producer does — except there may be no
                 // window to wake yet. If the slot is still empty the result simply
                 // waits in the channel and is drained by the first `render()`,
@@ -1062,8 +1120,10 @@ impl ApplicationHandler for App {
         let budget = Budget::for_tier(tier, mem_budget_mb, cpus);
         let tex_pool = Arc::new(TexturePool::with_max_total(budget.texpool_max));
 
+        let komga_cfg = config::komga_file().map(|p| yosh_komga::config::KomgaConfig::load(&p)).unwrap_or_default();
         let mut ui = UiState {
             status: format!("{} ({:?})", gpu.adapter_info.name, gpu.adapter_info.backend),
+            komga: crate::komga::KomgaUi::from_config(&komga_cfg),
             ..UiState::default()
         };
         // Resume the last book on a no-arg launch: open the most recent volume that
@@ -1242,6 +1302,11 @@ impl ApplicationHandler for App {
             queued_covers: std::collections::HashSet::new(),
             cover_loc: std::collections::HashMap::new(),
             update_rx: Some(update_rx),
+            komga_conn: komga_cfg.is_usable().then(|| komga_cfg.client().ok()).flatten(),
+            komga_cfg,
+            library_source: crate::ui::LibrarySource::Local,
+            komga_nav: yosh_komga::browse::Nav::default(),
+            komga_cache: std::collections::HashMap::new(),
             update: None,
             update_apply_rx: None,
             updating: false,
@@ -2206,6 +2271,11 @@ impl State {
             self.toast(tr().toast_nothing_open);
             return;
         };
+        // There's no file to show for a Komga book: take the key to its series page instead.
+        if yosh_komga::key::is_komga(&key) {
+            self.go_to_series();
+            return;
+        }
         let base = PathBuf::from(&key);
         let target = if base.is_dir() {
             // Folder (incl. single-image opens, which open the parent folder):
@@ -2648,6 +2718,117 @@ impl State {
 
     /// Kick off a recursive library scan off the main thread (generation-tagged so a
     /// newer pick/rescan wins). The result is applied in `poll_background`.
+    /// The Komga connection (built once per saved config, so its pooled HTTP connections
+    /// are reused), when it's enabled and complete.
+    fn komga_client(&self) -> Option<yosh_komga::api::Client> {
+        self.komga_conn.clone()
+    }
+
+    /// Everything a cover worker thread needs, cloned out of `self`.
+    fn cover_job(&self) -> CoverJob {
+        CoverJob {
+            tx: self.cover_tx.clone(),
+            cache_dir: config::cache_dir(),
+            wake: frame_waker(&self.window),
+            komga: self.komga_client(),
+        }
+    }
+
+    /// Show the Komga view `nav` describes: fetched off-thread (one view's worth, like the
+    /// web UI) and delivered through the library scan channel, so it lands in `set_library`
+    /// like a folder scan does.
+    fn start_komga(&mut self, nav: yosh_komga::browse::Nav) {
+        self.fetch_komga(Some(nav), None);
+    }
+
+    /// Re-fetch the current Komga view from the server (Rescan), ignoring the cache.
+    fn refresh_komga(&mut self) {
+        self.komga_cache.remove(&self.komga_nav);
+        self.start_komga(self.komga_nav.clone());
+    }
+
+    /// Back from reading a Komga book to its series page. No-op for anything else.
+    fn go_to_series(&mut self) {
+        let book = self
+            .volume_key
+            .as_deref()
+            .and_then(yosh_komga::key::parse)
+            .filter(|k| k.kind == yosh_komga::key::Kind::Book);
+        match book {
+            Some(k) => self.fetch_komga(None, Some(k.id)),
+            None => self.toast("Not a Komga book"),
+        }
+    }
+
+    /// `nav` is the view to show; with `None`, `locate_book` finds the series page of that
+    /// book id first (a book can be opened from any shelf, so the trail isn't known).
+    fn fetch_komga(&mut self, nav: Option<yosh_komga::browse::Nav>, locate_book: Option<String>) {
+        self.library_source = crate::ui::LibrarySource::Komga;
+        self.library_view = true;
+        if let Some(n) = &nav {
+            self.komga_nav = n.clone();
+            // A view fetched moments ago is shown straight away.
+            if let Some((at, listing)) = self.komga_cache.get(n)
+                && at.elapsed() < KOMGA_CACHE_TTL
+                && let Some(c) = self.komga_client()
+            {
+                let host = yosh_komga::key::host_of(c.base_url());
+                let lib = Library::from_komga(n.clone(), &host, listing.clone());
+                self.scan_gen = self.scan_gen.wrapping_add(1); // drop any fetch still in flight
+                self.set_library(lib);
+                self.scanning = false;
+                self.window.request_redraw();
+                return;
+            }
+        }
+        self.scan_gen = self.scan_gen.wrapping_add(1);
+        self.scanning = true;
+        let generation = self.scan_gen;
+        let tx = self.scan_tx.clone();
+        let wake = frame_waker(&self.window);
+        let client = self.komga_client();
+        std::thread::spawn(move || {
+            let lib = match &client {
+                None => Library::komga_error(nav.unwrap_or_default(), "", "Komga is not set up (Settings → Komga server…)".into()),
+                Some(c) => {
+                    let host = yosh_komga::key::host_of(c.base_url());
+                    let nav = match (nav, locate_book) {
+                        (Some(n), _) => Ok(n),
+                        (None, Some(book)) => yosh_komga::browse::locate_book(c, &book),
+                        (None, None) => Ok(Default::default()),
+                    };
+                    match nav {
+                        Err(e) => Library::komga_error(Default::default(), &host, e.to_string()),
+                        Ok(nav) => match yosh_komga::browse::list(c, &nav) {
+                            Ok(listing) => Library::from_komga(nav, &host, listing),
+                            Err(e) => Library::komga_error(nav, &host, e.to_string()),
+                        },
+                    }
+                }
+            };
+            let _ = tx.send((generation, lib));
+            wake(); // send-then-wake
+        });
+        self.window.request_redraw();
+    }
+
+    /// Switch the library view between the local folder library and the Komga server.
+    fn set_library_source(&mut self, source: crate::ui::LibrarySource) {
+        use crate::ui::LibrarySource;
+        self.set_library(Library::empty());
+        self.library_view = true;
+        match source {
+            LibrarySource::Komga => self.start_komga(self.komga_nav.clone()),
+            LibrarySource::Local => {
+                self.library_source = LibrarySource::Local;
+                match self.settings.library_root.clone() {
+                    Some(root) => self.start_scan(PathBuf::from(root)),
+                    None => self.scanning = false,
+                }
+            }
+        }
+    }
+
     fn start_scan(&mut self, root: PathBuf) {
         self.scan_gen = self.scan_gen.wrapping_add(1);
         self.scanning = true;
@@ -2664,12 +2845,13 @@ impl State {
     /// Replace the displayed library: free the old cover textures, reset the cover
     /// queue, and rebuild the path→volume index used to route decoded covers.
     fn set_library(&mut self, lib: Library) {
+        self.ui.library_serial = self.ui.library_serial.wrapping_add(1);
         self.free_cover_textures();
         self.queued_covers.clear();
         self.cover_loc.clear();
         for (si, s) in lib.series.iter().enumerate() {
             for (vi, v) in s.volumes.iter().enumerate() {
-                self.cover_loc.insert(v.path.clone(), (si, vi));
+                self.cover_loc.entry(v.path.clone()).or_default().push((si, vi));
             }
         }
         self.library = lib;
@@ -2688,7 +2870,7 @@ impl State {
             // Stamp recency for visible covers; gather undecoded, not-yet-queued ones.
             let mut batch: Vec<(PathBuf, VolKind)> = Vec::new();
             for path in &visible {
-                if let Some(&(si, vi)) = self.cover_loc.get(path) {
+                for &(si, vi) in self.cover_loc.get(path).map(Vec::as_slice).unwrap_or_default() {
                     let v = &mut self.library.series[si].volumes[vi];
                     v.last_seen = clock;
                     if v.thumb.is_none() && self.queued_covers.insert(path.clone()) {
@@ -2697,26 +2879,26 @@ impl State {
                 }
             }
             if !batch.is_empty() {
-                let tx = self.cover_tx.clone();
-                let cache_dir = config::cache_dir();
-                let wake = frame_waker(&self.window);
-                std::thread::spawn(move || {
-                    let mut resizer = Resizer::new();
-                    for (path, kind) in batch {
-                        if let Some(img) = yosh_engine::thumbcache::load_or_decode(
-                            cache_dir.as_deref(),
-                            &path,
-                            THUMB_H,
-                            &mut resizer,
-                            || cover_bytes(&path, kind),
-                        ) {
-                            if tx.send((path, img)).is_err() {
-                                break; // receiver gone (app closing)
-                            }
-                            wake(); // send-then-wake, per cover — they stream in
-                        }
+                // Local covers are cheap and disk-bound: one worker, in order. Komga covers
+                // are one HTTP round trip each, so several workers share the queue (and the
+                // connection pool) instead of paying that latency one cover at a time.
+                let (remote, local): (Vec<_>, Vec<_>) = batch.into_iter().partition(|(_, k)| *k == VolKind::Komga);
+                if !local.is_empty() {
+                    let mut it = local.into_iter();
+                    let ctx = self.cover_job();
+                    std::thread::spawn(move || run_cover_worker(&mut || it.next(), &ctx));
+                }
+                if !remote.is_empty() {
+                    let workers = KOMGA_COVER_WORKERS.min(remote.len());
+                    let queue = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(remote)));
+                    for _ in 0..workers {
+                        let queue = queue.clone();
+                        let ctx = self.cover_job();
+                        std::thread::spawn(move || {
+                            run_cover_worker(&mut || queue.lock().ok().and_then(|mut q| q.pop_front()), &ctx)
+                        });
                     }
-                });
+                }
             }
         }
 
@@ -2755,6 +2937,23 @@ impl State {
     /// in `render`. Each call bumps `open_gen`; only the newest result is applied,
     /// so rapid `[`/`]` supersede in-flight opens instead of queuing stale swaps.
     fn open(&mut self, path: &Path) {
+        // A Komga library or series card navigates into it instead of opening a book.
+        if let Some(key) = yosh_komga::key::parse(&path.to_string_lossy())
+            && key.kind != yosh_komga::key::Kind::Book
+        {
+            let title = self
+                .library
+                .all_volumes()
+                .find(|v| v.path == path)
+                .map(|v| v.name.clone())
+                .unwrap_or_default();
+            let child = self.library.komga.as_ref().and_then(|k| k.nav.child(&key, &title));
+            if let Some(nav) = child {
+                self.set_library(Library::empty());
+                self.start_komga(nav);
+            }
+            return;
+        }
         self.open_t0 = Some(Instant::now());
         if cfg!(debug_assertions) {
             eprintln!("[open] initiated: {}", path.display());
@@ -2766,6 +2965,7 @@ impl State {
         self.opening = true;
         self.opening_key = Some(path.clone());
         let wake = frame_waker(&self.window);
+        let komga = self.komga_client();
         // Where reading will most likely resume, mirroring `set_source`'s precedence
         // (a pending CLI start index beats the saved position). Computed here because
         // the closure can't touch `self`. Advisory only — `set_source` re-resolves it
@@ -2781,7 +2981,7 @@ impl State {
                 .filter(|&i| i > 0)
         };
         std::thread::spawn(move || {
-            let _ = tx.send((generation, build_source(&path, hint)));
+            let _ = tx.send((generation, build_source(&path, hint, komga.as_ref())));
             wake(); // send-then-wake (the drain for this one lives in `render`)
         });
     }
@@ -2978,7 +3178,7 @@ impl State {
                 // on an empty listing.
                 // No resume hint: only folders and still-growing zips are watched, and
                 // neither is a sequential archive, so nothing would read it.
-                let built = build_source(&path, None).ok().map(|(src, _, _)| src);
+                let built = build_source(&path, None, None).ok().map(|(src, _, _)| src);
                 // Always send (even on error) so `rescanning` clears.
                 let _ = tx.send((generation, built));
                 wake(); // send-then-wake
@@ -3270,6 +3470,14 @@ impl State {
         // textures and rebuilds the path→volume index).
         while let Ok((generation, lib)) = self.scan_rx.try_recv() {
             if generation == self.scan_gen {
+                // The Komga view that landed is where "Rescan" and the Komga tab return to
+                // (it may differ from the one requested: back-to-series finds its own).
+                if let Some(view) = &lib.komga {
+                    self.komga_nav = view.nav.clone();
+                    if lib.error.is_none() {
+                        self.komga_cache.insert(view.nav.clone(), (Instant::now(), view.listing.clone()));
+                    }
+                }
                 self.set_library(lib);
                 self.scanning = false;
                 changed = true;
@@ -3279,7 +3487,9 @@ impl State {
         // steps that must run on the main thread).
         while let Ok((path, img)) = self.cover_rx.try_recv() {
             self.queued_covers.remove(&path);
-            if let Some(&(si, vi)) = self.cover_loc.get(&path) {
+            // Every card showing this cover gets its own texture (the same book can sit
+            // on several shelves).
+            for (si, vi) in self.cover_loc.get(&path).cloned().unwrap_or_default() {
                 let pt = PagePipeline::upload(
                     &self.gpu.device,
                     &self.gpu.queue,
@@ -3322,6 +3532,7 @@ impl State {
         // Live folder refresh: react to images added/removed in the open folder.
         changed |= self.poll_folder_watch();
         // Auto-update: pick up the background check result and any apply result.
+        changed |= self.ui.komga.poll();
         if let Some(rx) = self.update_rx.take() {
             match rx.try_recv() {
                 Ok(u) => {
@@ -4040,6 +4251,9 @@ impl State {
             _ => String::new(),
         };
         self.ui.color_detection = self.settings.color_detection;
+        self.ui.komga_available = self.komga_client().is_some();
+        self.ui.open_is_komga = self.volume_key.as_deref().is_some_and(yosh_komga::key::is_komga);
+        self.ui.library_source = self.library_source;
         // Read-only hotkey display model for the Hotkeys page + F1 help overlay.
         self.ui.hotkeys = self.settings.hotkeys.clone();
         // Lets the chrome tell "nothing open" (→ onboarding panel) apart from the
@@ -4530,6 +4744,19 @@ impl State {
             // resolves to the tier already running.
             self.apply_perf();
         }
+        // Komga settings: Save writes the separate komga.json; Test runs off-thread.
+        if let Some(cfg) = self.ui.komga.take_save() {
+            if let Some(path) = config::komga_file() {
+                cfg.save(&path);
+            }
+            self.komga_conn = cfg.is_usable().then(|| cfg.client().ok()).flatten();
+            self.komga_cfg = cfg;
+            self.komga_cache.clear(); // possibly another server now
+            ui_acted = true;
+        }
+        if let Some(w) = self.reader.waker.clone() {
+            self.ui.komga.start_test_if_requested(&w);
+        }
         if let Some(mode) = self.ui.req_set_color_detection.take() {
             self.settings.color_detection = mode;
             self.reader.set_decode_options(effective_decode_options(
@@ -4754,21 +4981,39 @@ impl State {
             self.update_apply_rx = Some(rx);
             ui_acted = true;
         }
+        if std::mem::take(&mut self.ui.req_komga_series) {
+            self.go_to_series();
+            ui_acted = true;
+        }
+        if let Some(source) = self.ui.req_library_source.take() {
+            self.set_library_source(source);
+            ui_acted = true;
+        }
+        if let Some(nav) = self.ui.komga_goto.take() {
+            // A page / breadcrumb / search jump: keep the current cards until the new ones land.
+            self.start_komga(nav);
+            ui_acted = true;
+        }
         if let Some(root) = self.ui.pending_library.take() {
             // Clear the grid to the "Scanning…" state and scan the new root off-thread.
             self.set_library(Library::empty());
             self.library_view = true;
+            self.library_source = crate::ui::LibrarySource::Local;
             self.settings.library_root = Some(root.to_string_lossy().into_owned());
             config::save(&self.settings);
             self.start_scan(root);
             ui_acted = true;
         }
         if std::mem::take(&mut self.ui.rescan)
-            && let Some(root) = self.library.root.clone()
         {
             // Keep the current grid visible until the fresh scan lands (no flicker).
-            self.start_scan(root);
-            ui_acted = true;
+            if self.library_source == crate::ui::LibrarySource::Komga {
+                self.refresh_komga();
+                ui_acted = true;
+            } else if let Some(root) = self.library.root.clone() {
+                self.start_scan(root);
+                ui_acted = true;
+            }
         }
         if std::mem::take(&mut self.ui.req_toggle_library) {
             self.library_view = !self.library_view;

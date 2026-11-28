@@ -10,12 +10,14 @@ use yosh_engine::i18n::tr;
 use yosh_engine::page::PageTexture;
 use yosh_engine::source::{FolderSource, PageSource, ZipSource, is_image_ext};
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum VolKind {
     Folder,
     Zip,
     Rar,
     Sevenz,
+    /// A book on a Komga server; its path is a `komga://` key.
+    Komga,
 }
 
 pub struct Volume {
@@ -59,6 +61,23 @@ pub struct Series {
 pub struct Library {
     pub root: Option<PathBuf>,
     pub series: Vec<Series>,
+    /// Why a remote library couldn't be listed (shown instead of "no comics").
+    pub error: Option<String>,
+    /// Set when this is a Komga view rather than a scanned folder.
+    pub komga: Option<KomgaView>,
+}
+
+/// Where a Komga library view is, for the breadcrumb and pager above it.
+pub struct KomgaView {
+    pub nav: yosh_komga::browse::Nav,
+    /// Zero-based page, page count and total items (a library's Series tab is paginated).
+    pub page: usize,
+    pub pages: usize,
+    pub total: usize,
+    /// A series page's details.
+    pub info: Option<yosh_komga::browse::SeriesInfo>,
+    /// What the server answered, kept so the view can be shown again without a request.
+    pub listing: yosh_komga::browse::Listing,
 }
 
 impl Library {
@@ -66,7 +85,58 @@ impl Library {
         Self {
             root: None,
             series: Vec::new(),
+            error: None,
+            komga: None,
         }
+    }
+
+    /// One Komga view as cards. How `series` is laid out depends on the view:
+    /// - a series page: `[header, books]`, the header being one volume — the series itself —
+    ///   so its cover loads through the same pipeline as every other cover;
+    /// - a library's Recommended page: one section per shelf;
+    /// - the library list / a library's Series tab: one section.
+    pub fn from_komga(nav: yosh_komga::browse::Nav, host: &str, listing: yosh_komga::browse::Listing) -> Self {
+        use yosh_komga::browse::{Item, Nav};
+        let kept = listing.clone();
+        let volumes = |items: Vec<Item>| -> Vec<Volume> {
+            items
+                .into_iter()
+                .map(|i| {
+                    let mut v = Volume::new(PathBuf::from(i.key), i.title, VolKind::Komga);
+                    v.caption = i.caption;
+                    v
+                })
+                .collect()
+        };
+        let root = PathBuf::from(yosh_komga::key::root(host));
+        let section = |name: &str, volumes: Vec<Volume>| Series { dir: root.clone(), name: name.to_string(), volumes };
+        let mut series = Vec::new();
+        if let Some(info) = &listing.info {
+            let header = Item { key: info.key.clone(), title: info.title.clone(), caption: String::new() };
+            series.push(section("", volumes(vec![header])));
+            series.push(section("", volumes(listing.items)));
+        } else if matches!(nav, Nav::Library { tab: yosh_komga::browse::LibTab::Recommended, .. }) {
+            for shelf in listing.shelves {
+                series.push(section(&shelf.title, volumes(shelf.items)));
+            }
+        } else {
+            series.push(section("", volumes(listing.items)));
+        }
+        Self {
+            series,
+            root: Some(root.clone()),
+            error: None,
+            komga: Some(KomgaView { nav, page: listing.page, pages: listing.pages, total: listing.total, info: listing.info, listing: kept }),
+        }
+    }
+
+    /// A Komga view that couldn't be fetched: empty, but still knows where it was so the
+    /// breadcrumbs, pager and Rescan keep working.
+    pub fn komga_error(nav: yosh_komga::browse::Nav, host: &str, error: String) -> Self {
+        let mut lib = Self::from_komga(nav, host, Default::default());
+        lib.series.clear();
+        lib.error = Some(error);
+        lib
     }
 
     /// Recursively scan `root` and group its comics into [`Series`] — every folder
@@ -96,6 +166,8 @@ impl Library {
         Self {
             root: Some(root.to_path_buf()),
             series,
+            error: None,
+            komga: None,
         }
     }
 
@@ -307,14 +379,67 @@ pub fn cover_bytes(path: &Path, kind: VolKind) -> Option<std::sync::Arc<Vec<u8>>
             let s = ZipSource::new(path).ok()?;
             (s.len() > 0).then(|| s.read_page(0).ok()).flatten()
         }
-        VolKind::Rar | VolKind::Sevenz => None,
+        VolKind::Rar | VolKind::Sevenz | VolKind::Komga => None,
     }
+}
+
+/// A Komga card's cover: a book's or a series' thumbnail from the server (fetched on the
+/// cover worker thread). Libraries have none.
+pub fn komga_cover(client: &yosh_komga::api::Client, key: &Path) -> Option<std::sync::Arc<Vec<u8>>> {
+    use yosh_komga::key::{Kind, parse};
+    let k = parse(&key.to_string_lossy())?;
+    let bytes = match k.kind {
+        Kind::Book => client.book_thumbnail(&k.id),
+        Kind::Series => client.series_thumbnail(&k.id),
+        Kind::Library => return None,
+    };
+    bytes.ok().map(std::sync::Arc::new)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn komga_views_lay_out_their_cards_by_kind() {
+        use yosh_komga::browse::{Item, LibTab, Listing, Nav, Ref, Shelf, SeriesInfo};
+        let item = |key: &str, title: &str, caption: &str| Item { key: key.into(), title: title.into(), caption: caption.into() };
+        let lib_ref = || Ref { id: "L".into(), name: "Manga".into() };
+
+        // Series tab: one section of keyed cards, with the page totals.
+        let listing = Listing { items: vec![item("komga://h/series/S1", "Berserk", "Berserk\n3 books")], page: 1, pages: 4, total: 100, ..Default::default() };
+        let nav = Nav::library_home(lib_ref()).with_tab(LibTab::Series);
+        let lib = Library::from_komga(nav, "h", listing);
+        assert_eq!(lib.root.as_deref(), Some(Path::new("komga://h")));
+        let v = &lib.series[0].volumes[0];
+        assert_eq!((v.path.as_path(), v.name.as_str(), v.caption.as_str(), v.kind), (Path::new("komga://h/series/S1"), "Berserk", "Berserk\n3 books", VolKind::Komga));
+        let view = lib.komga.as_ref().unwrap();
+        assert_eq!((view.page, view.pages, view.total, lib.series.len()), (1, 4, 100, 1));
+
+        // Recommended: a section per shelf.
+        let shelves = vec![
+            Shelf { title: "Keep Reading".into(), items: vec![item("komga://h/book/B1", "t", "c")] },
+            Shelf { title: "Recently Added Series".into(), items: vec![item("komga://h/series/S1", "s", "c")] },
+        ];
+        let lib = Library::from_komga(Nav::library_home(lib_ref()), "h", Listing { shelves, ..Default::default() });
+        let names: Vec<_> = lib.series.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["Keep Reading", "Recently Added Series"]);
+
+        // A series page: the series itself first (its cover), then its books.
+        let info = SeriesInfo { key: "komga://h/series/S1".into(), title: "Berserk".into(), ..Default::default() };
+        let listing = Listing { items: vec![item("komga://h/book/B1", "One", "1 - One\n9 pages")], info: Some(info), ..Default::default() };
+        let nav = Nav::Series { library: lib_ref(), series: Ref { id: "S1".into(), name: "Berserk".into() } };
+        let lib = Library::from_komga(nav, "h", listing);
+        assert_eq!(lib.series.len(), 2);
+        assert_eq!(lib.series[0].volumes[0].path, Path::new("komga://h/series/S1"));
+        assert_eq!(lib.series[1].volumes[0].path, Path::new("komga://h/book/B1"));
+        assert!(lib.komga.unwrap().info.is_some());
+
+        let failed = Library::komga_error(Nav::Libraries, "h", "boom".into());
+        assert!(failed.is_empty() && failed.komga.is_some());
+        assert_eq!(failed.error.as_deref(), Some("boom"));
+    }
 
     #[test]
     fn vol_state_transitions() {

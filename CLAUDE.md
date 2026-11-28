@@ -390,6 +390,15 @@ run `cargo fmt` over upstream files: upstream is not rustfmt-clean, so it only a
   live in `crates/mangacolor`, behind the engine's `mangacolor` feature, and only embed weights when
   `ogsov_weights.npz` / `ogsox_*` exist there (CI fetches them from the `MANGACOLOR_WEIGHTS_URL` secret via
   `.github/actions/fetch-weights`); without them ML modes report "unavailable" and keep colour.
+- **Komga** (`crates/komga-api` + `crates/yosh-komga` + `yosh/src/komga.rs`): `komga-api` is a standalone
+  blocking REST client (API key, `X-API-Key`); `yosh-komga` has `KomgaSource` (a `PageSource`), the separate
+  `komga.json` config (`config::komga_file()`), `komga://<host>/{book,series,library}/<id>` volume keys, and
+  `browse` (the web-UI-style Komga › library › series navigation: a library has a RECOMMENDED tab of shelves and a
+  paginated, searchable SERIES tab; a series page shows its metadata above its books; only `DIVINA` books are
+  listed; `locate_book` finds the series page of an open book — the top bar's "Series" button / `E`). The library view has a Local / Komga source switch: a Komga view is one `Library` page of
+  cards (`Library::from_komga`), fetched one request's worth at a time through the scan channel
+  (`State::start_komga`), and cards navigate in `State::open` instead of opening a book. The local library
+  folder setting is never touched by Komga.
 - **Versions** are `<upstream version>-nao.<n>` (e.g. `0.11.3-nao.1`); the installer's four-part Windows
   version is derived from it in `release.yml`.
 - **Commits**: author with the git identity configured in the checkout, no `Co-Authored-By` trailer.

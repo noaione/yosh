@@ -15,6 +15,7 @@ mod config;
 mod flipbench;
 mod gpu;
 mod hotkeys;
+mod komga;
 mod library;
 mod mwf;
 mod profile_editor;

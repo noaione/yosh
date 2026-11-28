@@ -321,6 +321,19 @@ fn config_file() -> Option<PathBuf> {
         .map(|d| d.config_dir().join("state.json"))
 }
 
+/// The Komga connection file (`yosh-komga.json` beside the exe when portable, else
+/// `komga.json` next to `state.json`): kept apart from the main settings so the API key
+/// isn't mixed into them.
+pub fn komga_file() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+        && is_portable_dir(dir)
+    {
+        return Some(dir.join("yosh-komga.json"));
+    }
+    directories::ProjectDirs::from("", "the-database", "yosh").map(|d| d.config_dir().join("komga.json"))
+}
+
 /// Whether this yosh is portable (a `yosh-portable.txt` marker beside the exe).
 pub fn portable() -> bool {
     std::env::current_exe().ok().and_then(|e| e.parent().map(is_portable_dir)).unwrap_or(false)

@@ -33,17 +33,24 @@ const VERSION: u32 = 2;
 /// target height. `None` if the volume's metadata can't be read (then we skip the
 /// cache and decode live).
 fn cache_name(vol_path: &Path, target_h: u32) -> Option<String> {
-    let m = std::fs::metadata(vol_path).ok()?;
-    let mtime = m
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
     let mut h = std::collections::hash_map::DefaultHasher::new();
     vol_path.to_string_lossy().hash(&mut h);
-    mtime.hash(&mut h);
-    m.len().hash(&mut h);
+    match std::fs::metadata(vol_path) {
+        Ok(m) => {
+            let mtime = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            mtime.hash(&mut h);
+            m.len().hash(&mut h);
+        }
+        // A remote volume (`scheme://…`, e.g. a Komga book) has no file to stat: its key
+        // alone names the entry.
+        Err(_) if vol_path.to_string_lossy().contains("://") => {}
+        Err(_) => return None,
+    }
     target_h.hash(&mut h);
     Some(format!("v{VERSION}-{:016x}.png", h.finish()))
 }
@@ -171,6 +178,15 @@ pub fn load_or_decode<F: FnOnce() -> Option<std::sync::Arc<Vec<u8>>>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_volumes_are_cached_by_key_but_missing_local_files_are_not() {
+        let a = cache_name(Path::new("komga://h/book/1"), 540).expect("remote key is cacheable");
+        assert_ne!(Some(a.clone()), cache_name(Path::new("komga://h/book/2"), 540));
+        assert_ne!(Some(a.clone()), cache_name(Path::new("komga://h/book/1"), 270));
+        assert_eq!(Some(a), cache_name(Path::new("komga://h/book/1"), 540));
+        assert_eq!(cache_name(Path::new("/no/such/volume.cbz"), 540), None);
+    }
 
     #[test]
     fn only_other_versions_of_our_own_files_are_stale() {
