@@ -33,6 +33,9 @@ pub struct Volume {
     /// Monotonic stamp of the last frame this cover was on screen — drives LRU
     /// eviction so a deep library can't pin every cover texture at once.
     pub last_seen: u64,
+    /// The server's read state for a Komga book (when progress sync is on); it takes the
+    /// place of the local progress map for this card.
+    pub remote: Option<VolState>,
 }
 
 impl Volume {
@@ -45,6 +48,7 @@ impl Volume {
             thumb: None,
             thumb_tex: None,
             last_seen: 0,
+            remote: None,
         }
     }
 }
@@ -95,7 +99,7 @@ impl Library {
     ///   so its cover loads through the same pipeline as every other cover;
     /// - a library's Recommended page: one section per shelf;
     /// - the library list / a library's Series tab: one section.
-    pub fn from_komga(nav: yosh_komga::browse::Nav, host: &str, listing: yosh_komga::browse::Listing) -> Self {
+    pub fn from_komga(nav: yosh_komga::browse::Nav, host: &str, listing: yosh_komga::browse::Listing, server_progress: bool) -> Self {
         use yosh_komga::browse::{Item, Nav};
         let kept = listing.clone();
         let volumes = |items: Vec<Item>| -> Vec<Volume> {
@@ -104,6 +108,9 @@ impl Library {
                 .map(|i| {
                     let mut v = Volume::new(PathBuf::from(i.key), i.title, VolKind::Komga);
                     v.caption = i.caption;
+                    if server_progress && let Some(r) = i.read {
+                        v.remote = Some(remote_state(r));
+                    }
                     v
                 })
                 .collect()
@@ -112,7 +119,7 @@ impl Library {
         let section = |name: &str, volumes: Vec<Volume>| Series { dir: root.clone(), name: name.to_string(), volumes };
         let mut series = Vec::new();
         if let Some(info) = &listing.info {
-            let header = Item { key: info.key.clone(), title: info.title.clone(), caption: String::new() };
+            let header = Item { key: info.key.clone(), title: info.title.clone(), ..Default::default() };
             series.push(section("", volumes(vec![header])));
             series.push(section("", volumes(listing.items)));
         } else if matches!(nav, Nav::Library { tab: yosh_komga::browse::LibTab::Recommended, .. }) {
@@ -133,7 +140,7 @@ impl Library {
     /// A Komga view that couldn't be fetched: empty, but still knows where it was so the
     /// breadcrumbs, pager and Rescan keep working.
     pub fn komga_error(nav: yosh_komga::browse::Nav, host: &str, error: String) -> Self {
-        let mut lib = Self::from_komga(nav, host, Default::default());
+        let mut lib = Self::from_komga(nav, host, Default::default(), false);
         lib.series.clear();
         lib.error = Some(error);
         lib
@@ -253,6 +260,17 @@ pub enum VolState {
     /// Started but not finished; the fraction read (0..1) drives the progress bar.
     InProgress(f32),
     Finished,
+}
+
+/// A Komga book's read state from the server's progress.
+fn remote_state(r: yosh_komga::browse::Read) -> VolState {
+    if r.completed || (r.pages > 0 && r.page >= r.pages) {
+        VolState::Finished
+    } else if r.page > 0 {
+        VolState::InProgress(r.page as f32 / r.pages.max(1) as f32)
+    } else {
+        VolState::Unread
+    }
 }
 
 /// Derive a volume's read state. `Finished` once the furthest page seen reached
@@ -404,13 +422,13 @@ mod tests {
     #[test]
     fn komga_views_lay_out_their_cards_by_kind() {
         use yosh_komga::browse::{Item, LibTab, Listing, Nav, Ref, Shelf, SeriesInfo};
-        let item = |key: &str, title: &str, caption: &str| Item { key: key.into(), title: title.into(), caption: caption.into() };
+        let item = |key: &str, title: &str, caption: &str| Item { key: key.into(), title: title.into(), caption: caption.into(), ..Default::default() };
         let lib_ref = || Ref { id: "L".into(), name: "Manga".into() };
 
         // Series tab: one section of keyed cards, with the page totals.
         let listing = Listing { items: vec![item("komga://h/series/S1", "Berserk", "Berserk\n3 books")], page: 1, pages: 4, total: 100, ..Default::default() };
         let nav = Nav::library_home(lib_ref()).with_tab(LibTab::Series);
-        let lib = Library::from_komga(nav, "h", listing);
+        let lib = Library::from_komga(nav, "h", listing, true);
         assert_eq!(lib.root.as_deref(), Some(Path::new("komga://h")));
         let v = &lib.series[0].volumes[0];
         assert_eq!((v.path.as_path(), v.name.as_str(), v.caption.as_str(), v.kind), (Path::new("komga://h/series/S1"), "Berserk", "Berserk\n3 books", VolKind::Komga));
@@ -422,7 +440,7 @@ mod tests {
             Shelf { title: "Keep Reading".into(), items: vec![item("komga://h/book/B1", "t", "c")] },
             Shelf { title: "Recently Added Series".into(), items: vec![item("komga://h/series/S1", "s", "c")] },
         ];
-        let lib = Library::from_komga(Nav::library_home(lib_ref()), "h", Listing { shelves, ..Default::default() });
+        let lib = Library::from_komga(Nav::library_home(lib_ref()), "h", Listing { shelves, ..Default::default() }, true);
         let names: Vec<_> = lib.series.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, ["Keep Reading", "Recently Added Series"]);
 
@@ -430,7 +448,7 @@ mod tests {
         let info = SeriesInfo { key: "komga://h/series/S1".into(), title: "Berserk".into(), ..Default::default() };
         let listing = Listing { items: vec![item("komga://h/book/B1", "One", "1 - One\n9 pages")], info: Some(info), ..Default::default() };
         let nav = Nav::Series { library: lib_ref(), series: Ref { id: "S1".into(), name: "Berserk".into() } };
-        let lib = Library::from_komga(nav, "h", listing);
+        let lib = Library::from_komga(nav, "h", listing, true);
         assert_eq!(lib.series.len(), 2);
         assert_eq!(lib.series[0].volumes[0].path, Path::new("komga://h/series/S1"));
         assert_eq!(lib.series[1].volumes[0].path, Path::new("komga://h/book/B1"));
@@ -439,6 +457,24 @@ mod tests {
         let failed = Library::komga_error(Nav::Libraries, "h", "boom".into());
         assert!(failed.is_empty() && failed.komga.is_some());
         assert_eq!(failed.error.as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn server_progress_becomes_card_state_only_when_enabled() {
+        use yosh_komga::browse::{Item, Listing, Nav, Read};
+        let read = |page, completed| Some(Read { page, pages: 10, completed });
+        let items = || {
+            vec![
+                Item { key: "komga://h/book/a".into(), read: read(4, false), ..Default::default() },
+                Item { key: "komga://h/book/b".into(), read: read(10, true), ..Default::default() },
+                Item { key: "komga://h/book/c".into(), read: None, ..Default::default() },
+            ]
+        };
+        let on = Library::from_komga(Nav::Libraries, "h", Listing { items: items(), ..Default::default() }, true);
+        let states: Vec<_> = on.series[0].volumes.iter().map(|v| v.remote).collect();
+        assert_eq!(states, [Some(VolState::InProgress(0.4)), Some(VolState::Finished), None]);
+        let off = Library::from_komga(Nav::Libraries, "h", Listing { items: items(), ..Default::default() }, false);
+        assert!(off.series[0].volumes.iter().all(|v| v.remote.is_none()));
     }
 
     #[test]

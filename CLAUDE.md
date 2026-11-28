@@ -399,6 +399,12 @@ run `cargo fmt` over upstream files: upstream is not rustfmt-clean, so it only a
   cards (`Library::from_komga`), fetched one request's worth at a time through the scan channel
   (`State::start_komga`), and cards navigate in `State::open` instead of opening a book. The local library
   folder setting is never touched by Komga.
+- **Komga progress sync** (on by default; `KomgaConfig::sync_progress`, a checkbox in the Komga window):
+  `yosh_komga::sync::ProgressSync` decides when to PATCH read-progress (never for the opening page, debounced,
+  flushed on book switch / quit; driven by `State::sync_komga_progress` each frame), opening a book resumes at the
+  server's page (`browse::resume_index`, unless "start at first page" is set), cards show the server's read state
+  (`Volume::remote`), and `[` / `]` step through the series (`browse::sibling_book`). With sync off none of that
+  happens and Komga's progress is never touched.
 - **Versions** are `<upstream version>-nao.<n>` (e.g. `0.11.3-nao.1`); the installer's four-part Windows
   version is derived from it in `release.yml`.
 - **Commits**: author with the git identity configured in the checkout, no `Co-Authored-By` trailer.

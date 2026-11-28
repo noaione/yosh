@@ -104,14 +104,25 @@ impl Nav {
     }
 }
 
+/// How far the signed-in user has read a book.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Read {
+    /// Last page read (1-based) and the book's page count.
+    pub page: u32,
+    pub pages: u32,
+    pub completed: bool,
+}
+
 /// One card: a library, a series or a book.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Item {
     /// The `komga://` key (its kind says what opening it does).
     pub key: String,
     pub title: String,
     /// The text under the card (up to two lines).
     pub caption: String,
+    /// A book's reading progress on the server (`None`: never opened, or not a book).
+    pub read: Option<Read>,
 }
 
 /// A titled row of cards on the Recommended page.
@@ -194,6 +205,36 @@ fn join<T>(h: std::thread::ScopedJoinHandle<'_, Result<T, Error>>) -> Result<T, 
     h.join().unwrap_or_else(|_| Err(Error::Io("worker panicked".into())))
 }
 
+/// The book `delta` places after (negative: before) `book_id` in its series, as a key.
+/// `Ok(None)` at either end of the series.
+pub fn sibling_book(client: &Client, book_id: &str, delta: i64) -> Result<Option<String>, Error> {
+    let host = key::host_of(client.base_url());
+    let series_id = client.book(book_id)?.series_id;
+    let ids: Vec<String> = client.books(&series_id)?.into_iter().map(|b| b.id).collect();
+    Ok(neighbor(&ids, book_id, delta).map(|i| key::book(&host, &ids[i])))
+}
+
+/// The keys of every readable book in `book_id`'s series, in reading order (what `[` / `]`
+/// walk through; fetched when a book is opened so stepping needs no request).
+pub fn series_book_keys(client: &Client, book_id: &str) -> Result<Vec<String>, Error> {
+    let host = key::host_of(client.base_url());
+    let series_id = client.book(book_id)?.series_id;
+    Ok(client.books(&series_id)?.into_iter().map(|b| key::book(&host, &b.id)).collect())
+}
+
+/// The index `delta` places from `current` in `ids`, if there is one.
+fn neighbor(ids: &[String], current: &str, delta: i64) -> Option<usize> {
+    let at = ids.iter().position(|i| i == current)? as i64;
+    usize::try_from(at + delta).ok().filter(|&i| i < ids.len())
+}
+
+/// Where Komga says reading should resume: the 0-based page index of the last page read,
+/// or the first page for a finished book. `None` when the book was never opened.
+pub fn resume_index(read: Option<komga_api::ReadProgress>) -> Option<usize> {
+    let p = read?;
+    Some(if p.completed { 0 } else { (p.page as usize).saturating_sub(1) })
+}
+
 /// The six shelves of the Recommended page, fetched in parallel (one request each).
 fn recommended(client: &Client, host: &str, library_id: &str) -> Result<Listing, Error> {
     let n = SHELF_SIZE;
@@ -223,7 +264,7 @@ fn recommended(client: &Client, host: &str, library_id: &str) -> Result<Listing,
 fn libraries_listing(host: &str, libraries: Vec<Library>) -> Listing {
     let items: Vec<Item> = libraries
         .into_iter()
-        .map(|l| Item { key: key::library(host, &l.id), caption: l.name.clone(), title: l.name })
+        .map(|l| Item { key: key::library(host, &l.id), caption: l.name.clone(), title: l.name, ..Default::default() })
         .collect();
     Listing { total: items.len(), items, pages: 1, ..Default::default() }
 }
@@ -261,7 +302,7 @@ fn series_item(host: &str, s: &Series) -> Item {
         1 => format!("{title}\n1 book"),
         n => format!("{title}\n{n} books"),
     };
-    Item { key: key::series(host, &s.id), title, caption }
+    Item { key: key::series(host, &s.id), title, caption, ..Default::default() }
 }
 
 /// A book card. On a shelf the caption leads with the series (the cards come from many
@@ -278,7 +319,8 @@ fn book_item(host: &str, b: &Book, with_series: bool) -> Item {
             n => format!("{label}\n{n} pages"),
         }
     };
-    Item { key: key::book(host, &b.id), title, caption }
+    let read = b.read_progress.map(|p| Read { page: p.page, pages: b.media.pages_count, completed: p.completed });
+    Item { key: key::book(host, &b.id), title, caption, read }
 }
 
 fn book_shelf(title: &str, host: &str, books: Vec<Book>) -> Option<Shelf> {
@@ -385,9 +427,36 @@ mod tests {
     }
 
     #[test]
+    fn siblings_are_the_neighbours_in_the_series() {
+        let ids: Vec<String> = ["a", "b", "c"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(neighbor(&ids, "b", 1), Some(2));
+        assert_eq!(neighbor(&ids, "b", -1), Some(0));
+        assert_eq!(neighbor(&ids, "a", -1), None);
+        assert_eq!(neighbor(&ids, "c", 1), None);
+        assert_eq!(neighbor(&ids, "zzz", 1), None);
+    }
+
+    #[test]
+    fn resume_follows_the_servers_progress() {
+        use komga_api::ReadProgress;
+        assert_eq!(resume_index(None), None);
+        assert_eq!(resume_index(Some(ReadProgress { page: 42, completed: false })), Some(41));
+        assert_eq!(resume_index(Some(ReadProgress { page: 200, completed: true })), Some(0), "a finished book starts over");
+        assert_eq!(resume_index(Some(ReadProgress { page: 0, completed: false })), Some(0));
+    }
+
+    #[test]
+    fn book_cards_carry_the_servers_read_state() {
+        let mut b = book("B1", "1", "One", 30, "DIVINA");
+        assert_eq!(book_item("h", &b, false).read, None);
+        b.read_progress = Some(komga_api::ReadProgress { page: 12, completed: false });
+        assert_eq!(book_item("h", &b, false).read, Some(Read { page: 12, pages: 30, completed: false }));
+    }
+
+    #[test]
     fn libraries_list_as_cards() {
         let l = libraries_listing("h", vec![Library { id: "1".into(), name: "Manga".into() }]);
-        assert_eq!(l.items, [Item { key: "komga://h/library/1".into(), title: "Manga".into(), caption: "Manga".into() }]);
+        assert_eq!(l.items, [Item { key: "komga://h/library/1".into(), title: "Manga".into(), caption: "Manga".into(), read: None }]);
         assert_eq!((l.page, l.pages, l.total), (0, 1, 1));
     }
 

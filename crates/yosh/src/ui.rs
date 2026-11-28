@@ -2481,7 +2481,7 @@ fn library_komga(ui: &mut egui::Ui, st: &mut UiState, lib: &Library, libctx: &Li
 /// One Komga card (cover + caption), with the read state the local progress map has.
 fn komga_card(ui: &mut egui::Ui, st: &mut UiState, v: &crate::library::Volume, libctx: &LibCtx) -> egui::Rect {
     let key = v.path.to_string_lossy();
-    let state = vol_state(libctx.progress, libctx.last_pages, key.as_ref());
+    let state = v.remote.unwrap_or_else(|| vol_state(libctx.progress, libctx.last_pages, key.as_ref()));
     let is_current = libctx.current_key == Some(key.as_ref());
     volume_cell(ui, st, &v.caption, &v.name, v.path.clone(), v.thumb, state, is_current)
 }

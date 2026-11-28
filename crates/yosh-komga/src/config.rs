@@ -7,13 +7,23 @@ use std::path::Path;
 use komga_api::{Client, Error};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct KomgaConfig {
     pub enabled: bool,
     /// The server as typed in a browser, e.g. `https://komga.example.com`.
     pub url: String,
     pub api_key: String,
+    /// Keep Komga's reading progress in step with yosh: resume a book where the server says
+    /// you were, send the page back as you read, and show the server's read state on cards.
+    /// On by default; turn it off to leave your Komga progress untouched.
+    pub sync_progress: bool,
+}
+
+impl Default for KomgaConfig {
+    fn default() -> Self {
+        Self { enabled: false, url: String::new(), api_key: String::new(), sync_progress: true }
+    }
 }
 
 impl KomgaConfig {
@@ -59,8 +69,9 @@ mod tests {
     fn save_and_load_round_trip() {
         let dir = tmp("rt");
         let path = dir.join("komga.json");
-        let c = KomgaConfig { enabled: true, url: "https://k".into(), api_key: "abc".into() };
+        let c = KomgaConfig { enabled: true, url: "https://k".into(), api_key: "abc".into(), sync_progress: false };
         c.save(&path);
+        assert!(!KomgaConfig::load(&path).sync_progress, "the off switch is remembered");
         assert_eq!(KomgaConfig::load(&path), c);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -81,12 +92,13 @@ mod tests {
         let c = KomgaConfig::load(&path);
         assert_eq!(c.url, "https://k");
         assert!(!c.enabled && !c.is_usable());
+        assert!(c.sync_progress, "progress sync is on unless switched off");
         let _ = std::fs::remove_file(path);
     }
 
     #[test]
     fn usable_needs_url_key_and_enabled() {
-        let mut c = KomgaConfig { enabled: true, url: "k".into(), api_key: "x".into() };
+        let mut c = KomgaConfig { enabled: true, url: "k".into(), api_key: "x".into(), ..Default::default() };
         assert!(c.is_usable());
         c.api_key = "  ".into();
         assert!(!c.is_usable());

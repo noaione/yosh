@@ -23,6 +23,7 @@ pub enum Status {
 pub struct KomgaUi {
     pub open: bool,
     enabled: bool,
+    sync_progress: bool,
     url: String,
     api_key: String,
     status: Status,
@@ -33,12 +34,17 @@ pub struct KomgaUi {
 
 impl KomgaUi {
     pub fn from_config(cfg: &KomgaConfig) -> Self {
-        Self { enabled: cfg.enabled, url: cfg.url.clone(), api_key: cfg.api_key.clone(), ..Self::default() }
+        Self { enabled: cfg.enabled, sync_progress: cfg.sync_progress, url: cfg.url.clone(), api_key: cfg.api_key.clone(), ..Self::default() }
     }
 
     /// The form as a config (what Save writes).
     pub fn config(&self) -> KomgaConfig {
-        KomgaConfig { enabled: self.enabled, url: self.url.trim().to_string(), api_key: self.api_key.trim().to_string() }
+        KomgaConfig {
+            enabled: self.enabled,
+            url: self.url.trim().to_string(),
+            api_key: self.api_key.trim().to_string(),
+            sync_progress: self.sync_progress,
+        }
     }
 
     pub fn show(&mut self, ctx: &egui::Context) {
@@ -54,6 +60,10 @@ impl KomgaUi {
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
                 ui.checkbox(&mut self.enabled, "Enable Komga");
+                ui.checkbox(&mut self.sync_progress, "Sync reading progress").on_hover_text(
+                    "Resume books where Komga says you were, send the page back as you read, and show \
+Komga's read state on cards. Off leaves your Komga progress untouched.",
+                );
                 ui.label("Server URL");
                 ui.add(egui::TextEdit::singleline(&mut self.url).hint_text("https://komga.example.com").desired_width(320.0));
                 ui.label("API key");

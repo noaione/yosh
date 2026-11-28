@@ -386,6 +386,19 @@ struct State {
     /// Recently fetched Komga views, so going back (breadcrumb, Series button, tabs) is
     /// instant instead of another round of requests. Rescan bypasses it.
     komga_cache: std::collections::HashMap<yosh_komga::browse::Nav, (Instant, yosh_komga::browse::Listing)>,
+    /// When to send the open Komga book's reading progress back to the server.
+    komga_sync: yosh_komga::sync::ProgressSync,
+    /// Results of off-thread "next/previous book in the series" lookups.
+    komga_sib_tx: std::sync::mpsc::Sender<Result<(Option<String>, i64), String>>,
+    komga_sib_rx: std::sync::mpsc::Receiver<Result<(Option<String>, i64), String>>,
+    /// The open Komga book's series as book keys in reading order, fetched in the background
+    /// when the book opens so `[` / `]` are instant; the key is the book it was fetched for.
+    komga_siblings: Option<(String, Vec<String>)>,
+    komga_sibs_tx: std::sync::mpsc::Sender<(String, Vec<String>)>,
+    komga_sibs_rx: std::sync::mpsc::Receiver<(String, Vec<String>)>,
+    /// A page flip ran into the first/last page: the direction and when. A second flip the
+    /// same way within `BOUNDARY_WINDOW` moves on to the neighbouring book.
+    boundary_armed: Option<(i64, Instant)>,
     update: Option<update::Update>,
     update_apply_rx: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
     updating: bool,
@@ -513,6 +526,10 @@ type InfoRows = (
     Vec<(usize, Vec<(String, Option<String>)>)>,
 );
 
+/// How long after hitting the first/last page a second flip the same way moves to the
+/// neighbouring book.
+const BOUNDARY_WINDOW: Duration = Duration::from_secs(2);
+
 /// How long a fetched Komga view is reused before it's requested again.
 const KOMGA_CACHE_TTL: Duration = Duration::from_secs(120);
 
@@ -569,16 +586,25 @@ fn push_recent(settings: &mut config::Settings, key: &str) {
 /// `SevenzSource::with_start`. It is advisory: `set_source` re-resolves the real
 /// start index authoritatively at apply time, and a mismatch costs extraction
 /// order, never correctness. The random-access formats ignore it entirely.
-fn build_source(path: &Path, resume: Option<usize>, komga: Option<&yosh_komga::api::Client>) -> Built {
+fn build_source(path: &Path, resume: Option<usize>, komga: Option<&yosh_komga::api::Client>, komga_resume: bool) -> Built {
     // A Komga book (`komga://<host>/book/<id>`): fetch its page list and stream pages.
     if let Some(key) = yosh_komga::key::parse(&path.to_string_lossy()) {
         if key.kind != yosh_komga::key::Kind::Book {
             return Err("not a book".into());
         }
         let client = komga.ok_or("Komga is not set up (Settings → Komga server…)")?;
-        return yosh_komga::KomgaSource::open(client, &key.id)
-            .map(|s| (Arc::new(s) as Arc<dyn PageSource>, path.to_path_buf(), None))
-            .map_err(|e| e.to_string());
+        // With progress sync on, where the server says you were is the start page; the book's
+        // detail (with that progress) is fetched alongside its page list.
+        let (source, book) = std::thread::scope(|s| {
+            let book = s.spawn(|| komga_resume.then(|| client.book(&key.id).ok()).flatten());
+            let source = yosh_komga::KomgaSource::open(client, &key.id);
+            (source, book.join().ok().flatten())
+        });
+        let source = source.map_err(|e| e.to_string())?;
+        let start = book
+            .and_then(|b| yosh_komga::browse::resume_index(b.read_progress))
+            .map(|i| i.min(source.len().saturating_sub(1)));
+        return Ok((Arc::new(source) as Arc<dyn PageSource>, path.to_path_buf(), start));
     }
     if path.is_dir() {
         return FolderSource::new(path)
@@ -999,7 +1025,7 @@ impl App {
                         .copied()
                         .filter(|&i| i > 0)
                 };
-                let _ = tx.send((1, build_source(&path, hint, None)));
+                let _ = tx.send((1, build_source(&path, hint, None, false)));
                 // Send-then-wake, as every producer does — except there may be no
                 // window to wake yet. If the slot is still empty the result simply
                 // waits in the channel and is drained by the first `render()`,
@@ -1191,6 +1217,8 @@ impl ApplicationHandler for App {
             .expect("desktop resumed builds State once");
         // Channels for sibling-volume prescans and the off-thread Tab info overlay.
         let (sib_tx, sib_rx) = std::sync::mpsc::channel();
+        let (komga_sib_tx, komga_sib_rx) = std::sync::mpsc::channel();
+        let (komga_sibs_tx, komga_sibs_rx) = std::sync::mpsc::channel();
         let (info_tx, info_rx) = std::sync::mpsc::channel();
         // Channels for the live-folder-refresh watcher: raw notify events in, and
         // off-thread `FolderSource` rebuilds out.
@@ -1307,6 +1335,13 @@ impl ApplicationHandler for App {
             library_source: crate::ui::LibrarySource::Local,
             komga_nav: yosh_komga::browse::Nav::default(),
             komga_cache: std::collections::HashMap::new(),
+            komga_sync: Default::default(),
+            komga_sib_tx,
+            komga_sib_rx,
+            komga_siblings: None,
+            komga_sibs_tx,
+            komga_sibs_rx,
+            boundary_armed: None,
             update: None,
             update_apply_rx: None,
             updating: false,
@@ -1763,6 +1798,26 @@ impl State {
         });
     }
 
+    /// Flip a page; running into the first/last page arms the boundary: the toast says so, and
+    /// flipping the same way again within `BOUNDARY_WINDOW` moves on to the neighbouring book.
+    fn flip(&mut self, dir: i64) {
+        if self.reader.step(dir) || !self.reader.at_edge(dir) {
+            self.boundary_armed = None;
+            return;
+        }
+        let now = Instant::now();
+        if self.boundary_armed.is_some_and(|(d, at)| d == dir && now.duration_since(at) < BOUNDARY_WINDOW) {
+            self.boundary_armed = None;
+            self.reader.pending_toasts.clear();
+            self.jump_volume(dir);
+        } else {
+            self.boundary_armed = Some((dir, now));
+            // Replace the reader's own "last page" toast with the one that says what comes next.
+            self.reader.pending_toasts.clear();
+            self.toast(if dir > 0 { "Last page — flip again for the next book" } else { "First page — flip again for the previous book" });
+        }
+    }
+
     fn apply_action(&mut self, action: Action) {
         match action {
             Action::Forward => {
@@ -1770,7 +1825,7 @@ impl State {
                     let vh = self.reader.viewport.h as f32;
                     self.reader.scroll_by(vh * 0.9);
                 } else {
-                    self.reader.step(1);
+                    self.flip(1);
                 }
             }
             Action::Backward => {
@@ -1778,25 +1833,15 @@ impl State {
                     let vh = self.reader.viewport.h as f32;
                     self.reader.scroll_by(-vh * 0.9);
                 } else {
-                    self.reader.step(-1);
+                    self.flip(-1);
                 }
             }
             // In RTL, "left" advances the story; in LTR, "right" does. (Page-flip only.)
             Action::Right if !self.reader.scroll_mode => {
-                self.reader
-                    .step(if self.reader.direction == Direction::Ltr {
-                        1
-                    } else {
-                        -1
-                    });
+                self.flip(if self.reader.direction == Direction::Ltr { 1 } else { -1 });
             }
             Action::Left if !self.reader.scroll_mode => {
-                self.reader
-                    .step(if self.reader.direction == Direction::Ltr {
-                        -1
-                    } else {
-                        1
-                    });
+                self.flip(if self.reader.direction == Direction::Ltr { -1 } else { 1 });
             }
             Action::Right | Action::Left => {}
             Action::First => self.reader.goto(0),
@@ -2300,6 +2345,31 @@ impl State {
         // Base "current" on the pending target if an open is in flight, so a
         // second `[`/`]` advances from the not-yet-loaded neighbor instead of
         // repeating it.
+        // A Komga book: the neighbours come from its series on the server.
+        let current = self.opening_key.as_ref().map(|p| p.to_string_lossy().into_owned()).or_else(|| self.volume_key.clone());
+        let komga_book = current.as_deref().and_then(yosh_komga::key::parse).filter(|k| k.kind == yosh_komga::key::Kind::Book);
+        if let (Some(book), Some(current)) = (komga_book, current) {
+            // The series is known: step through it right away.
+            if let Some((_, keys)) = &self.komga_siblings
+                && let Some(at) = keys.iter().position(|k| *k == current)
+            {
+                match usize::try_from(at as i64 + delta).ok().and_then(|i| keys.get(i)).cloned() {
+                    Some(next) => self.open(&PathBuf::from(next)),
+                    None => self.toast(if delta < 0 { tr().toast_first_book } else { tr().toast_last_book }),
+                }
+                return;
+            }
+            self.toast("Finding the next book…");
+            if let Some(client) = self.komga_client() {
+                let (tx, wake) = (self.komga_sib_tx.clone(), frame_waker(&self.window));
+                std::thread::spawn(move || {
+                    let found = yosh_komga::browse::sibling_book(&client, &book.id, delta).map(|k| (k, delta)).map_err(|e| e.to_string());
+                    let _ = tx.send(found);
+                    wake(); // send-then-wake
+                });
+            }
+            return;
+        }
         let cur = match self.opening_key.clone() {
             Some(p) => p,
             None => match &self.volume_key {
@@ -2362,6 +2432,7 @@ impl State {
     }
 
     fn persist(&mut self) {
+        self.flush_komga_progress();
         if self.geometry_dirty {
             self.record_window_geometry();
             self.geometry_dirty = false;
@@ -2724,6 +2795,50 @@ impl State {
         self.komga_conn.clone()
     }
 
+    /// Whether reading progress is kept in step with Komga (set up, and not switched off).
+    fn komga_sync_on(&self) -> bool {
+        self.komga_conn.is_some() && self.komga_cfg.sync_progress
+    }
+
+    /// Tell the reader's page to the progress tracker and send what has settled. Called
+    /// every frame while reading; a no-op unless a Komga book is open and sync is on.
+    fn sync_komga_progress(&mut self) {
+        if !self.komga_sync_on() || self.komga_sync.book().is_none() {
+            return;
+        }
+        let Some(len) = self.reader.source.as_ref().map(|s| s.len()) else { return };
+        let (a, b) = self.reader.visible_pages();
+        let now = Instant::now();
+        self.komga_sync.observe((b.unwrap_or(a) + 1) as u32, len as u32, now);
+        if let Some(update) = self.komga_sync.due(now) {
+            self.send_komga_progress(update);
+        }
+    }
+
+    /// Send one progress update off-thread (fire and forget: a failure just means Komga
+    /// keeps the older page). Cached views are dropped so their read state is refetched.
+    fn send_komga_progress(&mut self, (book, page, completed): yosh_komga::sync::Update) {
+        let Some(client) = self.komga_client() else { return };
+        self.komga_cache.clear();
+        std::thread::spawn(move || {
+            let _ = client.set_progress(&book, page, completed);
+        });
+    }
+
+    /// Send whatever progress is still pending, waiting briefly for the server — for the
+    /// moments the process is about to end.
+    fn flush_komga_progress(&mut self) {
+        if !self.komga_sync_on() {
+            return;
+        }
+        let (Some((book, page, completed)), Some(client)) = (self.komga_sync.flush(), self.komga_client()) else { return };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(client.set_progress(&book, page, completed));
+        });
+        let _ = rx.recv_timeout(Duration::from_secs(3));
+    }
+
     /// Everything a cover worker thread needs, cloned out of `self`.
     fn cover_job(&self) -> CoverJob {
         CoverJob {
@@ -2773,7 +2888,7 @@ impl State {
                 && let Some(c) = self.komga_client()
             {
                 let host = yosh_komga::key::host_of(c.base_url());
-                let lib = Library::from_komga(n.clone(), &host, listing.clone());
+                let lib = Library::from_komga(n.clone(), &host, listing.clone(), self.komga_cfg.sync_progress);
                 self.scan_gen = self.scan_gen.wrapping_add(1); // drop any fetch still in flight
                 self.set_library(lib);
                 self.scanning = false;
@@ -2787,6 +2902,7 @@ impl State {
         let tx = self.scan_tx.clone();
         let wake = frame_waker(&self.window);
         let client = self.komga_client();
+        let server_progress = self.komga_cfg.sync_progress;
         std::thread::spawn(move || {
             let lib = match &client {
                 None => Library::komga_error(nav.unwrap_or_default(), "", "Komga is not set up (Settings → Komga server…)".into()),
@@ -2800,7 +2916,7 @@ impl State {
                     match nav {
                         Err(e) => Library::komga_error(Default::default(), &host, e.to_string()),
                         Ok(nav) => match yosh_komga::browse::list(c, &nav) {
-                            Ok(listing) => Library::from_komga(nav, &host, listing),
+                            Ok(listing) => Library::from_komga(nav, &host, listing, server_progress),
                             Err(e) => Library::komga_error(nav, &host, e.to_string()),
                         },
                     }
@@ -2966,6 +3082,7 @@ impl State {
         self.opening_key = Some(path.clone());
         let wake = frame_waker(&self.window);
         let komga = self.komga_client();
+        let komga_resume = self.komga_sync_on() && !self.settings.resume_start_at_first_page;
         // Where reading will most likely resume, mirroring `set_source`'s precedence
         // (a pending CLI start index beats the saved position). Computed here because
         // the closure can't touch `self`. Advisory only — `set_source` re-resolves it
@@ -2981,7 +3098,7 @@ impl State {
                 .filter(|&i| i > 0)
         };
         std::thread::spawn(move || {
-            let _ = tx.send((generation, build_source(&path, hint, komga.as_ref())));
+            let _ = tx.send((generation, build_source(&path, hint, komga.as_ref(), komga_resume)));
             wake(); // send-then-wake (the drain for this one lives in `render`)
         });
     }
@@ -3039,6 +3156,25 @@ impl State {
         self.reader.source = Some(source);
         self.reader.open_at(idx);
         push_recent(&mut self.settings, &key);
+        // Leaving a Komga book: send its last page, then track the new one (if it is one).
+        if let Some(update) = self.komga_sync.flush() {
+            self.send_komga_progress(update);
+        }
+        let komga_book = yosh_komga::key::parse(&key).filter(|k| k.kind == yosh_komga::key::Kind::Book);
+        self.komga_sync.open(komga_book.as_ref().map(|k| k.id.clone()));
+        // The series' book list, for instant `[` / `]` (skipped when we already have it).
+        if let Some(book) = &komga_book
+            && !self.komga_siblings.as_ref().is_some_and(|(_, keys)| keys.contains(&key))
+            && let Some(client) = self.komga_client()
+        {
+            let (tx, wake, book_id, book_key) = (self.komga_sibs_tx.clone(), frame_waker(&self.window), book.id.clone(), key.clone());
+            std::thread::spawn(move || {
+                if let Ok(keys) = yosh_komga::browse::series_book_keys(&client, &book_id) {
+                    let _ = tx.send((book_key, keys));
+                    wake(); // send-then-wake
+                }
+            });
+        }
         self.volume_key = Some(key);
         self.ui.opened = Some(path.to_path_buf());
         self.library_view = false; // opening anything switches to the reader
@@ -3178,7 +3314,7 @@ impl State {
                 // on an empty listing.
                 // No resume hint: only folders and still-growing zips are watched, and
                 // neither is a sequential archive, so nothing would read it.
-                let built = build_source(&path, None, None).ok().map(|(src, _, _)| src);
+                let built = build_source(&path, None, None, false).ok().map(|(src, _, _)| src);
                 // Always send (even on error) so `rescanning` clears.
                 let _ = tx.send((generation, built));
                 wake(); // send-then-wake
@@ -3533,6 +3669,17 @@ impl State {
         changed |= self.poll_folder_watch();
         // Auto-update: pick up the background check result and any apply result.
         changed |= self.ui.komga.poll();
+        while let Ok(sibs) = self.komga_sibs_rx.try_recv() {
+            self.komga_siblings = Some(sibs);
+        }
+        while let Ok(found) = self.komga_sib_rx.try_recv() {
+            match found {
+                Ok((Some(key), _)) => self.open(&PathBuf::from(key)),
+                Ok((None, delta)) => self.toast(if delta < 0 { tr().toast_first_book } else { tr().toast_last_book }),
+                Err(e) => self.toast(&e),
+            }
+            changed = true;
+        }
         if let Some(rx) = self.update_rx.take() {
             match rx.try_recv() {
                 Ok(u) => {
@@ -4348,6 +4495,7 @@ impl State {
         }
         // Advance the read-tracking furthest-page mark for the library's read state.
         self.note_progress();
+        self.sync_komga_progress();
         if let Some((_, t)) = &self.toast
             && t.elapsed() >= TOAST_DURATION
         {
