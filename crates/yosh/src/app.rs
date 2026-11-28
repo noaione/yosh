@@ -592,7 +592,7 @@ fn build_source(path: &Path, resume: Option<usize>, komga: Option<&yosh_komga::a
         if key.kind != yosh_komga::key::Kind::Book {
             return Err("not a book".into());
         }
-        let client = komga.ok_or("Komga is not set up (Settings → Komga server…)")?;
+        let client = komga.ok_or_else(|| tr().komga.not_set_up.to_string())?;
         // With progress sync on, where the server says you were is the start page; the book's
         // detail (with that progress) is fetched alongside its page list.
         let (source, book) = std::thread::scope(|s| {
@@ -1814,7 +1814,7 @@ impl State {
             self.boundary_armed = Some((dir, now));
             // Replace the reader's own "last page" toast with the one that says what comes next.
             self.reader.pending_toasts.clear();
-            self.toast(if dir > 0 { "Last page — flip again for the next book" } else { "First page — flip again for the previous book" });
+            self.toast(if dir > 0 { tr().komga.last_page_flip } else { tr().komga.first_page_flip });
         }
     }
 
@@ -2359,7 +2359,7 @@ impl State {
                 }
                 return;
             }
-            self.toast("Finding the next book…");
+            self.toast(tr().komga.finding_next);
             if let Some(client) = self.komga_client() {
                 let (tx, wake) = (self.komga_sib_tx.clone(), frame_waker(&self.window));
                 std::thread::spawn(move || {
@@ -2871,7 +2871,7 @@ impl State {
             .filter(|k| k.kind == yosh_komga::key::Kind::Book);
         match book {
             Some(k) => self.fetch_komga(None, Some(k.id)),
-            None => self.toast("Not a Komga book"),
+            None => self.toast(tr().komga.not_komga_book),
         }
     }
 
@@ -2905,7 +2905,7 @@ impl State {
         let server_progress = self.komga_cfg.sync_progress;
         std::thread::spawn(move || {
             let lib = match &client {
-                None => Library::komga_error(nav.unwrap_or_default(), "", "Komga is not set up (Settings → Komga server…)".into()),
+                None => Library::komga_error(nav.unwrap_or_default(), "", tr().komga.not_set_up.into()),
                 Some(c) => {
                     let host = yosh_komga::key::host_of(c.base_url());
                     let nav = match (nav, locate_book) {

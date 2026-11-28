@@ -100,14 +100,19 @@ impl Library {
     /// - a library's Recommended page: one section per shelf;
     /// - the library list / a library's Series tab: one section.
     pub fn from_komga(nav: yosh_komga::browse::Nav, host: &str, listing: yosh_komga::browse::Listing, server_progress: bool) -> Self {
-        use yosh_komga::browse::{Item, Nav};
+        use yosh_komga::browse::{Detail, Item, Nav, ShelfKind};
         let kept = listing.clone();
         let volumes = |items: Vec<Item>| -> Vec<Volume> {
             items
                 .into_iter()
                 .map(|i| {
                     let mut v = Volume::new(PathBuf::from(i.key), i.title, VolKind::Komga);
-                    v.caption = i.caption;
+                    let k = &tr().komga;
+                    v.caption = match i.detail {
+                        Detail::None => i.caption,
+                        Detail::Books(n) => format!("{}\n{}", i.caption, (k.n_books)(n)),
+                        Detail::Pages(n) => format!("{}\n{}", i.caption, (k.n_pages)(n)),
+                    };
                     if server_progress && let Some(r) = i.read {
                         v.remote = Some(remote_state(r));
                     }
@@ -124,7 +129,16 @@ impl Library {
             series.push(section("", volumes(listing.items)));
         } else if matches!(nav, Nav::Library { tab: yosh_komga::browse::LibTab::Recommended, .. }) {
             for shelf in listing.shelves {
-                series.push(section(&shelf.title, volumes(shelf.items)));
+                let k = &tr().komga;
+                let title = match shelf.kind {
+                    ShelfKind::KeepReading => k.shelf_keep_reading,
+                    ShelfKind::OnDeck => k.shelf_on_deck,
+                    ShelfKind::Released => k.shelf_released,
+                    ShelfKind::AddedBooks => k.shelf_added_books,
+                    ShelfKind::AddedSeries => k.shelf_added_series,
+                    ShelfKind::UpdatedSeries => k.shelf_updated_series,
+                };
+                series.push(section(title, volumes(shelf.items)));
             }
         } else {
             series.push(section("", volumes(listing.items)));
@@ -421,12 +435,14 @@ mod tests {
 
     #[test]
     fn komga_views_lay_out_their_cards_by_kind() {
-        use yosh_komga::browse::{Item, LibTab, Listing, Nav, Ref, Shelf, SeriesInfo};
+        use yosh_komga::browse::{Detail, Item, LibTab, Listing, Nav, Ref, SeriesInfo, Shelf, ShelfKind};
         let item = |key: &str, title: &str, caption: &str| Item { key: key.into(), title: title.into(), caption: caption.into(), ..Default::default() };
         let lib_ref = || Ref { id: "L".into(), name: "Manga".into() };
 
         // Series tab: one section of keyed cards, with the page totals.
-        let listing = Listing { items: vec![item("komga://h/series/S1", "Berserk", "Berserk\n3 books")], page: 1, pages: 4, total: 100, ..Default::default() };
+        let mut series_item = item("komga://h/series/S1", "Berserk", "Berserk");
+        series_item.detail = Detail::Books(3);
+        let listing = Listing { items: vec![series_item], page: 1, pages: 4, total: 100, ..Default::default() };
         let nav = Nav::library_home(lib_ref()).with_tab(LibTab::Series);
         let lib = Library::from_komga(nav, "h", listing, true);
         assert_eq!(lib.root.as_deref(), Some(Path::new("komga://h")));
@@ -437,8 +453,8 @@ mod tests {
 
         // Recommended: a section per shelf.
         let shelves = vec![
-            Shelf { title: "Keep Reading".into(), items: vec![item("komga://h/book/B1", "t", "c")] },
-            Shelf { title: "Recently Added Series".into(), items: vec![item("komga://h/series/S1", "s", "c")] },
+            Shelf { kind: ShelfKind::KeepReading, items: vec![item("komga://h/book/B1", "t", "c")] },
+            Shelf { kind: ShelfKind::AddedSeries, items: vec![item("komga://h/series/S1", "s", "c")] },
         ];
         let lib = Library::from_komga(Nav::library_home(lib_ref()), "h", Listing { shelves, ..Default::default() }, true);
         let names: Vec<_> = lib.series.iter().map(|s| s.name.as_str()).collect();

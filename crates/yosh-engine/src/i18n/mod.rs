@@ -227,6 +227,57 @@ pub struct HotkeyStrings {
     pub status_reset_all: &'static str,
 }
 
+/// Labels and messages for the Komga server integration.
+pub struct KomgaStrings {
+    pub settings_button: &'static str,
+    pub enable: &'static str,
+    pub sync_progress: &'static str,
+    pub sync_progress_tip: &'static str,
+    pub server_url: &'static str,
+    pub api_key: &'static str,
+    pub save: &'static str,
+    pub test: &'static str,
+    pub connecting: &'static str,
+    pub stored_plain: &'static str,
+    pub tab_local: &'static str,
+    pub tab_komga: &'static str,
+    pub tab_recommended: &'static str,
+    pub tab_series: &'static str,
+    pub search_hint: &'static str,
+    pub search: &'static str,
+    pub loading: &'static str,
+    pub nothing_here: &'static str,
+    pub series_button: &'static str,
+    pub series_button_tip: &'static str,
+    pub not_komga_book: &'static str,
+    pub not_set_up: &'static str,
+    pub show_more: &'static str,
+    pub show_less: &'static str,
+    pub shelf_keep_reading: &'static str,
+    pub shelf_on_deck: &'static str,
+    pub shelf_released: &'static str,
+    pub shelf_added_books: &'static str,
+    pub shelf_added_series: &'static str,
+    pub shelf_updated_series: &'static str,
+    pub status_ongoing: &'static str,
+    pub status_ended: &'static str,
+    pub status_abandoned: &'static str,
+    pub status_hiatus: &'static str,
+    pub dir_ltr: &'static str,
+    pub dir_rtl: &'static str,
+    pub dir_vertical: &'static str,
+    pub dir_webtoon: &'static str,
+    pub finding_next: &'static str,
+    pub last_page_flip: &'static str,
+    pub first_page_flip: &'static str,
+    pub connected: fn(usize) -> String,
+    pub page_of: fn(usize, usize) -> String,
+    pub series_total: fn(usize) -> String,
+    pub by_authors: fn(&str) -> String,
+    pub n_books: fn(usize) -> String,
+    pub n_pages: fn(usize) -> String,
+}
+
 /// Every user-visible UI string. Grouped by where it shows up; the shell-specific
 /// groups are simply unused by the other shell.
 pub struct Strings {
@@ -543,6 +594,7 @@ pub struct Strings {
     pub help_title: &'static str,
     pub help_sections: &'static [HelpSection],
     pub hotkeys: HotkeyStrings,
+    pub komga: KomgaStrings,
 
     // --- desktop: Settings window ---
     pub scroll_speed: &'static str,
@@ -786,6 +838,13 @@ mod tests {
             assert!((t.unread)(7).contains('7'), "{l:?}");
             assert!((t.reading_unread)(7).contains('7'), "{l:?}");
             assert!((t.resume_book)("TITLE").contains("TITLE"), "{l:?}");
+            assert!((t.komga.connected)(7).contains('7'), "{l:?}");
+            let page = (t.komga.page_of)(3, 9);
+            assert!(page.contains('3') && page.contains('9'), "{l:?}");
+            assert!((t.komga.series_total)(7).contains('7'), "{l:?}");
+            assert!((t.komga.by_authors)("NAME").contains("NAME"), "{l:?}");
+            assert!((t.komga.n_books)(7).contains('7') && (t.komga.n_books)(1).contains('1'), "{l:?}");
+            assert!((t.komga.n_pages)(7).contains('7') && (t.komga.n_pages)(1).contains('1'), "{l:?}");
             assert!((t.rotate_now)(270).contains("270"), "{l:?}");
             assert!((t.toast_partial_archive)(42).contains("42"), "{l:?}");
             assert!((t.couldnt_open)("x.png").contains("x.png"), "{l:?}");

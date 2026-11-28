@@ -46,7 +46,7 @@ yosh opens the library grid (if a library folder was set) or shows the keys over
 Default `cargo build` needs no system libraries or C toolchain — every decoder is pure Rust.
 
 ## Formats
-- Sources: image folders, CBZ/ZIP, CBR/RAR (UnRAR), 7z/CB7.
+- Sources: image folders, CBZ/ZIP, CBR/RAR (UnRAR), 7z/CB7, and a Komga server (see below).
 - Images: PNG, JPEG, WebP, GIF, BMP, JPEG XL (.jxl), PSD, ICO, TIFF, TGA, DDS, OpenEXR, Radiance
   HDR, QOI, PNM. AVIF is **opt-in** (see below).
   - Animated GIF and animated WebP play back, with a mini panel for play/pause and frame stepping.
@@ -73,6 +73,36 @@ and the models (about 1 GB with an NVIDIA GPU).
   removes it).
 - **GPU memory:** when yosh is minimized, or two minutes after the last page it upscaled, the add-on
   gives its GPU memory back; the next page that needs it loads it again (under a second).
+
+## Komga (optional)
+yosh can read straight from a [Komga](https://komga.org) server, with the same page-turning as a local
+book. Nothing is contacted until you set it up.
+
+1. **Settings → Komga server…**: enter the server URL and an API key (create one in Komga under
+   *Account Settings → API Keys*), tick **Enable Komga**, then **Save** and **Test connection**.
+2. The library view now has a **Local | Komga** switch. Your local library folder is not touched.
+
+Browsing follows Komga's web UI, one request's worth at a time:
+
+- **Komga → library → series.** A library has a **RECOMMENDED** tab (Keep Reading, On Deck, recently
+  released / added books, recently added / updated series) and a **SERIES** tab (paginated, with search).
+- A **series page** shows its cover, status, publisher, age rating, language, reading direction, writers and
+  pencillers, genres, tags and summary above its books. Only comics (Komga's `DIVINA` media profile) are
+  listed; PDF and EPUB books are left out.
+- Covers come from the server's thumbnails and are cached on disk; views you just visited are reused for a
+  couple of minutes. **Rescan** asks the server again.
+
+Reading:
+
+- <kbd>[</kbd> / <kbd>]</kbd> go to the previous / next book of the series. Flipping onto the first or last
+  page shows a toast, and flipping once more within two seconds does the same (also for local volumes).
+- **Series** in the top bar (or <kbd>E</kbd>) returns to the open book's series page.
+- **Sync reading progress** (on by default, in the same window): a book opens where Komga says you were, the
+  page is sent back a moment after you stop flipping, and cards show Komga's read state. Switch it off and
+  yosh never reads or writes your Komga progress.
+
+The connection is stored in its own file, `komga.json` next to yosh's settings (`yosh-komga.json` beside
+the exe in portable mode). **The API key is saved there as plain text.**
 
 ## Controls (press <kbd>F1</kbd> in-app for the full list)
 The keyboard shortcuts below are the **defaults** — every one of them is

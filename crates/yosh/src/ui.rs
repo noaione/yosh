@@ -767,7 +767,7 @@ pub fn chrome(
             if st.reader_open && !library_view && ui.button(tr().library).clicked() {
                 st.req_toggle_library = true;
             }
-            if st.reader_open && !library_view && st.open_is_komga && ui.button("Series").on_hover_text("Back to this book's series page (E)").clicked() {
+            if st.reader_open && !library_view && st.open_is_komga && ui.button(tr().komga.series_button).on_hover_text(tr().komga.series_button_tip).clicked() {
                 st.req_komga_series = true;
             }
             ui.separator();
@@ -1563,7 +1563,7 @@ fn settings_window(ctx: &egui::Context, st: &mut UiState) {
             });
 
             ui.separator();
-            if ui.button("Komga server…").clicked() {
+            if ui.button(tr().komga.settings_button).clicked() {
                 st.komga.open = true;
             }
             if ui
@@ -2349,7 +2349,7 @@ fn source_tabs(ui: &mut egui::Ui, st: &mut UiState) {
     if !st.komga_available {
         return;
     }
-    for (source, label) in [(LibrarySource::Local, "Local"), (LibrarySource::Komga, "Komga")] {
+    for (source, label) in [(LibrarySource::Local, tr().komga.tab_local), (LibrarySource::Komga, tr().komga.tab_komga)] {
         if ui.selectable_label(st.library_source == source, label).clicked() && st.library_source != source {
             st.req_library_source = Some(source);
         }
@@ -2394,7 +2394,7 @@ fn library_komga(ui: &mut egui::Ui, st: &mut UiState, lib: &Library, libctx: &Li
         && let Nav::Library { tab, .. } = &view.nav
     {
         ui.horizontal(|ui| {
-            for (t, label) in [(LibTab::Recommended, "RECOMMENDED"), (LibTab::Series, "SERIES")] {
+            for (t, label) in [(LibTab::Recommended, tr().komga.tab_recommended), (LibTab::Series, tr().komga.tab_series)] {
                 if ui.selectable_label(*tab == t, egui::RichText::new(label).strong()).clicked() && *tab != t {
                     st.komga_goto = Some(view.nav.with_tab(t));
                 }
@@ -2402,20 +2402,20 @@ fn library_komga(ui: &mut egui::Ui, st: &mut UiState, lib: &Library, libctx: &Li
         });
         if *tab == LibTab::Series {
             ui.horizontal(|ui| {
-                let edit = ui.add(egui::TextEdit::singleline(&mut st.komga_search).hint_text("Search series").desired_width(220.0));
+                let edit = ui.add(egui::TextEdit::singleline(&mut st.komga_search).hint_text(tr().komga.search_hint).desired_width(220.0));
                 let submit = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if (ui.button("Search").clicked() || submit) && !st.scanning {
+                if (ui.button(tr().komga.search).clicked() || submit) && !st.scanning {
                     st.komga_goto = Some(view.nav.with_search(&st.komga_search));
                 }
                 ui.separator();
                 if ui.add_enabled(view.page > 0 && !st.scanning, egui::Button::new("◀")).clicked() {
                     st.komga_goto = Some(view.nav.with_page(view.page - 1));
                 }
-                ui.label(format!("Page {} of {}", view.page + 1, view.pages));
+                ui.label((tr().komga.page_of)(view.page + 1, view.pages));
                 if ui.add_enabled(view.page + 1 < view.pages && !st.scanning, egui::Button::new("▶")).clicked() {
                     st.komga_goto = Some(view.nav.with_page(view.page + 1));
                 }
-                ui.label(egui::RichText::new(format!("{} series", view.total)).weak());
+                ui.label(egui::RichText::new((tr().komga.series_total)(view.total)).weak());
             });
         }
     }
@@ -2426,11 +2426,11 @@ fn library_komga(ui: &mut egui::Ui, st: &mut UiState, lib: &Library, libctx: &Li
         ui.vertical_centered(|ui| {
             if st.scanning {
                 ui.add(egui::Spinner::new());
-                ui.label("Loading…");
+                ui.label(tr().komga.loading);
             } else if let Some(err) = &lib.error {
                 ui.colored_label(egui::Color32::from_rgb(0xe5, 0x39, 0x35), err);
             } else {
-                ui.label("Nothing here.");
+                ui.label(tr().komga.nothing_here);
             }
         });
         return;
@@ -2499,6 +2499,32 @@ fn komga_grid(ui: &mut egui::Ui, st: &mut UiState, volumes: &[crate::library::Vo
     });
 }
 
+/// The server's series status in the UI language (an unknown one is shown as sent).
+fn status_label(raw: &str) -> String {
+    let k = &tr().komga;
+    match raw {
+        "ONGOING" => k.status_ongoing,
+        "ENDED" => k.status_ended,
+        "ABANDONED" => k.status_abandoned,
+        "HIATUS" => k.status_hiatus,
+        other => return other.to_string(),
+    }
+    .to_string()
+}
+
+/// The server's reading direction in the UI language (empty when it isn't one we know).
+fn direction_label(raw: &str) -> String {
+    let k = &tr().komga;
+    match raw {
+        "LEFT_TO_RIGHT" => k.dir_ltr,
+        "RIGHT_TO_LEFT" => k.dir_rtl,
+        "VERTICAL" => k.dir_vertical,
+        "WEBTOON" => k.dir_webtoon,
+        _ => "",
+    }
+    .to_string()
+}
+
 /// A series page's top: the cover on the left; title, facts, people, genres/tags and the
 /// summary on the right (like the web UI's series page).
 fn series_header(ui: &mut egui::Ui, st: &mut UiState, info: &yosh_komga::browse::SeriesInfo, cover: &crate::library::Volume) {
@@ -2516,23 +2542,19 @@ fn series_header(ui: &mut egui::Ui, st: &mut UiState, info: &yosh_komga::browse:
             ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
             ui.label(egui::RichText::new(&info.title).size(26.0).strong());
             let mut facts: Vec<String> = Vec::new();
-            facts.push(info.status.clone());
+            facts.push(status_label(&info.status));
             facts.push(info.publisher.clone());
             facts.push(info.age_rating.map(|a| format!("{a}+")).unwrap_or_default());
             facts.push(info.language.to_uppercase());
-            facts.push(info.reading_direction.clone());
-            facts.push(match info.book_count {
-                0 => String::new(),
-                1 => "1 book".to_string(),
-                n => format!("{n} books"),
-            });
+            facts.push(direction_label(&info.reading_direction));
+            facts.push(if info.book_count == 0 { String::new() } else { (tr().komga.n_books)(info.book_count) });
             facts.push(info.release_date.get(..4).unwrap_or_default().to_string());
             facts.retain(|f| !f.is_empty());
             if !facts.is_empty() {
                 ui.label(egui::RichText::new(facts.join("  ·  ")).weak());
             }
             if !info.authors.is_empty() {
-                ui.label(format!("By {}", info.authors.join(", ")));
+                ui.label((tr().komga.by_authors)(&info.authors.join(", ")));
             }
             let chips: Vec<&String> = info.genres.iter().chain(info.tags.iter()).collect();
             if !chips.is_empty() {
@@ -2564,7 +2586,7 @@ fn series_header(ui: &mut egui::Ui, st: &mut UiState, info: &yosh_komga::browse:
                     job.wrap.max_rows = COLLAPSED_ROWS;
                 }
                 ui.add(egui::Label::new(job).wrap());
-                if long && ui.link(if st.komga_summary_open { "Show less" } else { "Show more" }).clicked() {
+                if long && ui.link(if st.komga_summary_open { tr().komga.show_less } else { tr().komga.show_more }).clicked() {
                     st.komga_summary_open = !st.komga_summary_open;
                 }
             }

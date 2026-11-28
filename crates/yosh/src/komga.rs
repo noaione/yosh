@@ -2,11 +2,11 @@
 //!
 //! Self-contained: [`KomgaUi`] owns the form, the status line and the receiver of the
 //! background "test connection" request, so `app.rs` only has to call `show`, `poll`,
-//! `take_save` and `start_test_if_requested` once per frame. The UI strings are English
-//! only for now (not in the i18n tables).
+//! `take_save` and `start_test_if_requested` once per frame.
 
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
+use yosh_engine::i18n::tr;
 use yosh_engine::pool::Waker;
 use yosh_komga::config::KomgaConfig;
 
@@ -52,6 +52,7 @@ impl KomgaUi {
             return;
         }
         let mut open = true;
+        let t = &tr().komga;
         egui::Window::new("Komga")
             .id(egui::Id::new("komga_window"))
             .collapsible(false)
@@ -59,28 +60,25 @@ impl KomgaUi {
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
-                ui.checkbox(&mut self.enabled, "Enable Komga");
-                ui.checkbox(&mut self.sync_progress, "Sync reading progress").on_hover_text(
-                    "Resume books where Komga says you were, send the page back as you read, and show \
-Komga's read state on cards. Off leaves your Komga progress untouched.",
-                );
-                ui.label("Server URL");
+                ui.checkbox(&mut self.enabled, t.enable);
+                ui.checkbox(&mut self.sync_progress, t.sync_progress).on_hover_text(t.sync_progress_tip);
+                ui.label(t.server_url);
                 ui.add(egui::TextEdit::singleline(&mut self.url).hint_text("https://komga.example.com").desired_width(320.0));
-                ui.label("API key");
+                ui.label(t.api_key);
                 ui.add(egui::TextEdit::singleline(&mut self.api_key).password(true).desired_width(320.0));
                 ui.horizontal(|ui| {
-                    if ui.button("Save").clicked() {
+                    if ui.button(t.save).clicked() {
                         self.save = true;
                     }
                     let testing = self.status == Status::Testing;
-                    if ui.add_enabled(!testing, egui::Button::new("Test connection")).clicked() {
+                    if ui.add_enabled(!testing, egui::Button::new(t.test)).clicked() {
                         self.test = true;
                     }
                 });
                 match &self.status {
                     Status::Idle => {}
                     Status::Testing => {
-                        ui.label("Connecting…");
+                        ui.label(t.connecting);
                     }
                     Status::Ok(msg) => {
                         ui.colored_label(egui::Color32::from_rgb(0x4c, 0xaf, 0x50), msg);
@@ -89,7 +87,7 @@ Komga's read state on cards. Off leaves your Komga progress untouched.",
                         ui.colored_label(egui::Color32::from_rgb(0xe5, 0x39, 0x35), msg);
                     }
                 }
-                ui.label(egui::RichText::new("Stored as plain text in komga.json next to yosh's settings.").weak().small());
+                ui.label(egui::RichText::new(t.stored_plain).weak().small());
             });
         self.open = open;
     }
@@ -117,7 +115,7 @@ Komga's read state on cards. Off leaves your Komga progress untouched.",
                     c.check()?;
                     c.libraries()
                 })
-                .map(|libs| format!("Connected — {} librar{}", libs.len(), if libs.len() == 1 { "y" } else { "ies" }))
+                .map(|libs| (tr().komga.connected)(libs.len()))
                 .map_err(|e| e.to_string());
             let _ = tx.send(result); // send first, then wake
             wake();

@@ -113,22 +113,45 @@ pub struct Read {
     pub completed: bool,
 }
 
+/// The count shown under a card's caption: the UI formats it ("12 books") in its language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Detail {
+    #[default]
+    None,
+    /// A series' number of books.
+    Books(usize),
+    /// A book's number of pages.
+    Pages(usize),
+}
+
 /// One card: a library, a series or a book.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Item {
     /// The `komga://` key (its kind says what opening it does).
     pub key: String,
     pub title: String,
-    /// The text under the card (up to two lines).
+    /// The text under the card (up to two lines), before `detail`.
     pub caption: String,
+    pub detail: Detail,
     /// A book's reading progress on the server (`None`: never opened, or not a book).
     pub read: Option<Read>,
 }
 
-/// A titled row of cards on the Recommended page.
+/// The rows of the Recommended page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShelfKind {
+    KeepReading,
+    OnDeck,
+    Released,
+    AddedBooks,
+    AddedSeries,
+    UpdatedSeries,
+}
+
+/// A row of cards on the Recommended page (the UI titles it by `kind`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Shelf {
-    pub title: String,
+    pub kind: ShelfKind,
     pub items: Vec<Item>,
 }
 
@@ -139,10 +162,11 @@ pub struct SeriesInfo {
     pub key: String,
     pub title: String,
     pub summary: String,
-    /// `Ongoing`, `Ended`, …
+    /// The server's raw `ONGOING` / `ENDED` / `ABANDONED` / `HIATUS` (the UI words it).
     pub status: String,
     pub publisher: String,
     pub language: String,
+    /// The server's raw `LEFT_TO_RIGHT` / `RIGHT_TO_LEFT` / `VERTICAL` / `WEBTOON`.
     pub reading_direction: String,
     pub age_rating: Option<u32>,
     pub authors: Vec<String>,
@@ -248,12 +272,12 @@ fn recommended(client: &Client, host: &str, library_id: &str) -> Result<Listing,
         (join(reading), join(deck), join(released), join(added), join(new_series), join(updated))
     });
     let shelves = [
-        book_shelf("Keep Reading", host, reading?),
-        book_shelf("On Deck", host, deck?),
-        book_shelf("Recently Released Books", host, released?),
-        book_shelf("Recently Added Books", host, added?),
-        series_shelf("Recently Added Series", host, new_series?),
-        series_shelf("Recently Updated Series", host, updated?),
+        book_shelf(ShelfKind::KeepReading, host, reading?),
+        book_shelf(ShelfKind::OnDeck, host, deck?),
+        book_shelf(ShelfKind::Released, host, released?),
+        book_shelf(ShelfKind::AddedBooks, host, added?),
+        series_shelf(ShelfKind::AddedSeries, host, new_series?),
+        series_shelf(ShelfKind::UpdatedSeries, host, updated?),
     ]
     .into_iter()
     .flatten()
@@ -281,10 +305,10 @@ fn series_page(host: &str, detail: &Series, books: Vec<Book>) -> Listing {
         key: key::series(host, &detail.id),
         title: detail.title().to_string(),
         summary: detail.summary().trim().to_string(),
-        status: capitalize(&meta.status),
+        status: meta.status.clone(),
         publisher: meta.publisher.clone(),
         language: meta.language.clone(),
-        reading_direction: reading_direction(&meta.reading_direction),
+        reading_direction: meta.reading_direction.clone(),
         age_rating: meta.age_rating,
         authors: unique_authors(&detail.books_metadata.authors),
         genres: meta.genres.clone(),
@@ -297,12 +321,8 @@ fn series_page(host: &str, detail: &Series, books: Vec<Book>) -> Listing {
 
 fn series_item(host: &str, s: &Series) -> Item {
     let title = s.title().to_string();
-    let caption = match s.books_count {
-        0 => title.clone(),
-        1 => format!("{title}\n1 book"),
-        n => format!("{title}\n{n} books"),
-    };
-    Item { key: key::series(host, &s.id), title, caption, ..Default::default() }
+    let detail = if s.books_count == 0 { Detail::None } else { Detail::Books(s.books_count as usize) };
+    Item { key: key::series(host, &s.id), caption: title.clone(), title, detail, ..Default::default() }
 }
 
 /// A book card. On a shelf the caption leads with the series (the cards come from many
@@ -311,48 +331,29 @@ fn book_item(host: &str, b: &Book, with_series: bool) -> Item {
     let number = if b.metadata.number.is_empty() { format_number(b.number) } else { b.metadata.number.clone() };
     let title = b.title().to_string();
     let label = if title.is_empty() { format!("#{number}") } else { format!("{number} - {title}") };
-    let caption = if with_series {
-        format!("{}\n{label}", b.series_title)
+    // On a shelf the cards come from many series, so the series leads; inside a series the
+    // page count does (the UI words it).
+    let (caption, detail) = if with_series {
+        (format!("{}\n{label}", b.series_title), Detail::None)
     } else {
-        match b.media.pages_count {
-            1 => format!("{label}\n1 page"),
-            n => format!("{label}\n{n} pages"),
-        }
+        (label, Detail::Pages(b.media.pages_count as usize))
     };
     let read = b.read_progress.map(|p| Read { page: p.page, pages: b.media.pages_count, completed: p.completed });
-    Item { key: key::book(host, &b.id), title, caption, read }
+    Item { key: key::book(host, &b.id), title, caption, detail, read }
 }
 
-fn book_shelf(title: &str, host: &str, books: Vec<Book>) -> Option<Shelf> {
+fn book_shelf(kind: ShelfKind, host: &str, books: Vec<Book>) -> Option<Shelf> {
     let items: Vec<Item> = books.iter().filter(|b| b.is_readable()).map(|b| book_item(host, b, true)).collect();
-    (!items.is_empty()).then(|| Shelf { title: title.to_string(), items })
+    (!items.is_empty()).then_some(Shelf { kind, items })
 }
 
-fn series_shelf(title: &str, host: &str, series: Vec<Series>) -> Option<Shelf> {
+fn series_shelf(kind: ShelfKind, host: &str, series: Vec<Series>) -> Option<Shelf> {
     let items: Vec<Item> = series.iter().map(|s| series_item(host, s)).collect();
-    (!items.is_empty()).then(|| Shelf { title: title.to_string(), items })
+    (!items.is_empty()).then_some(Shelf { kind, items })
 }
 
 fn format_number(n: f32) -> String {
     if n.fract() == 0.0 { format!("{}", n as i64) } else { format!("{n}") }
-}
-
-/// `ONGOING` → `Ongoing`, `HIATUS` → `Hiatus`.
-fn capitalize(s: &str) -> String {
-    let lower = s.to_lowercase();
-    let mut c = lower.chars();
-    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
-}
-
-fn reading_direction(s: &str) -> String {
-    match s {
-        "LEFT_TO_RIGHT" => "Left to right",
-        "RIGHT_TO_LEFT" => "Right to left",
-        "VERTICAL" => "Vertical",
-        "WEBTOON" => "Webtoon",
-        _ => "",
-    }
-    .to_string()
 }
 
 /// The creators worth showing: writers and pencillers, each name once, in order.
@@ -456,7 +457,7 @@ mod tests {
     #[test]
     fn libraries_list_as_cards() {
         let l = libraries_listing("h", vec![Library { id: "1".into(), name: "Manga".into() }]);
-        assert_eq!(l.items, [Item { key: "komga://h/library/1".into(), title: "Manga".into(), caption: "Manga".into(), read: None }]);
+        assert_eq!(l.items, [Item { key: "komga://h/library/1".into(), title: "Manga".into(), caption: "Manga".into(), ..Default::default() }]);
         assert_eq!((l.page, l.pages, l.total), (0, 1, 1));
     }
 
@@ -465,8 +466,8 @@ mod tests {
         let s = |id: &str, n: u32| Series { id: id.into(), name: id.into(), books_count: n, ..Default::default() };
         let page = Paged { content: vec![s("a", 1), s("b", 12), s("c", 0)], number: 1, total_pages: 4, total_elements: 100, last: false };
         let l = series_listing("h", page);
-        let captions: Vec<_> = l.items.iter().map(|i| i.caption.as_str()).collect();
-        assert_eq!(captions, ["a\n1 book", "b\n12 books", "c"]);
+        let details: Vec<_> = l.items.iter().map(|i| (i.caption.as_str(), i.detail)).collect();
+        assert_eq!(details, [("a", Detail::Books(1)), ("b", Detail::Books(12)), ("c", Detail::None)]);
         assert_eq!((l.page, l.pages, l.total), (1, 4, 100));
         assert_eq!(l.items[0].key, "komga://h/series/a");
     }
@@ -480,20 +481,22 @@ mod tests {
     #[test]
     fn book_cards_say_what_matters_where_they_are() {
         let b = book("B1", "20", "Exceeding 10,000", 29, "DIVINA");
-        assert_eq!(book_item("h", &b, true).caption, "Berserk\n20 - Exceeding 10,000");
-        assert_eq!(book_item("h", &b, false).caption, "20 - Exceeding 10,000\n29 pages");
+        let on_shelf = book_item("h", &b, true);
+        assert_eq!((on_shelf.caption.as_str(), on_shelf.detail), ("Berserk\n20 - Exceeding 10,000", Detail::None));
+        let in_series = book_item("h", &b, false);
+        assert_eq!((in_series.caption.as_str(), in_series.detail), ("20 - Exceeding 10,000", Detail::Pages(29)));
         let untitled = book("B2", "", "", 1, "DIVINA");
-        assert_eq!(book_item("h", &untitled, false).caption, "#0\n1 page");
+        assert_eq!(book_item("h", &untitled, false).caption, "#0");
     }
 
     #[test]
     fn shelves_drop_non_comics_and_vanish_when_empty() {
         let books = vec![book("B1", "1", "a", 10, "DIVINA"), book("B2", "2", "b", 10, "EPUB")];
-        let shelf = book_shelf("Recently Added Books", "h", books).unwrap();
+        let shelf = book_shelf(ShelfKind::AddedBooks, "h", books).unwrap();
         assert_eq!(shelf.items.len(), 1);
         assert_eq!(shelf.items[0].key, "komga://h/book/B1");
-        assert!(book_shelf("x", "h", vec![book("B3", "1", "c", 10, "PDF")]).is_none());
-        assert!(series_shelf("x", "h", vec![]).is_none());
+        assert!(book_shelf(ShelfKind::OnDeck, "h", vec![book("B3", "1", "c", 10, "PDF")]).is_none());
+        assert!(series_shelf(ShelfKind::AddedSeries, "h", vec![]).is_none());
     }
 
     #[test]
@@ -524,7 +527,7 @@ mod tests {
         };
         let l = series_page("h", &detail, vec![book("B1", "1", "One", 9, "DIVINA")]);
         let info = l.info.unwrap();
-        assert_eq!((info.title.as_str(), info.status.as_str(), info.reading_direction.as_str()), ("Berserk", "Ongoing", "Right to left"));
+        assert_eq!((info.title.as_str(), info.status.as_str(), info.reading_direction.as_str()), ("Berserk", "ONGOING", "RIGHT_TO_LEFT"));
         assert_eq!((info.summary.as_str(), info.authors.as_slice()), ("Guts.", ["Miura".to_string(), "Mori".to_string()].as_slice()));
         assert_eq!((info.age_rating, info.book_count, info.key.as_str()), (Some(18), 1, "komga://h/series/S1"));
         assert_eq!(l.items.len(), 1);
