@@ -278,6 +278,34 @@ pub struct KomgaStrings {
     pub n_pages: fn(usize) -> String,
 }
 
+/// Labels for the auto-levels options (Settings).
+pub struct LevelsStrings {
+    pub advanced: &'static str,
+    pub upper_limit: &'static str,
+    pub upper_limit_tip: &'static str,
+    pub peak_percentage: &'static str,
+    pub peak_percentage_tip: &'static str,
+    pub peak_prominence: &'static str,
+    pub peak_prominence_tip: &'static str,
+    pub median_filter: &'static str,
+    pub median_filter_tip: &'static str,
+    pub lower_limit: &'static str,
+    pub lower_limit_tip: &'static str,
+    pub upper_bound: &'static str,
+    pub upper_bound_tip: &'static str,
+    pub peak_offset: &'static str,
+    pub peak_offset_tip: &'static str,
+    pub tolerance: &'static str,
+    pub tolerance_tip: &'static str,
+    pub auto_gamma: &'static str,
+    pub auto_gamma_tip: &'static str,
+    pub gamma: &'static str,
+    pub gamma_tip: &'static str,
+    pub book_fallback: &'static str,
+    pub book_fallback_tip: &'static str,
+    pub reset: &'static str,
+}
+
 /// Every user-visible UI string. Grouped by where it shows up; the shell-specific
 /// groups are simply unused by the other shell.
 pub struct Strings {
@@ -441,8 +469,8 @@ pub struct Strings {
     pub col_scale: &'static str,
     pub col_model: &'static str,
     /// The rule table's auto-levels column, and its hover text.
-    pub col_levels: &'static str,
-    pub levels_hint: &'static str,
+    pub auto_levels: &'static str,
+    pub auto_levels_hint: &'static str,
     /// Which pages a rule applies to.
     pub pages_gray: &'static str,
     pub pages_color: &'static str,
@@ -595,6 +623,7 @@ pub struct Strings {
     pub help_sections: &'static [HelpSection],
     pub hotkeys: HotkeyStrings,
     pub komga: KomgaStrings,
+    pub levels: LevelsStrings,
 
     // --- desktop: Settings window ---
     pub scroll_speed: &'static str,

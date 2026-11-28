@@ -124,6 +124,7 @@ impl ColorDetectionPref {
                 Self::Ml => ColorDetection::Ml,
                 Self::Ogsox => ColorDetection::Ogsox,
             },
+            ..Default::default()
         }
     }
 }
@@ -141,6 +142,11 @@ pub struct Settings {
     pub gpu: bool,
     /// Color-page detection used by HQ CPU downscale.
     pub color_detection: ColorDetectionPref,
+    /// Auto-adjust the levels of gray pages (nimages' autolevel), after colour detection; for normal
+    /// reading and AI upscaling alike. Off by default.
+    pub auto_levels: bool,
+    /// The autolevel's parameters (every nimages `PeakStats` / `Levels` option).
+    pub levels: yosh_engine::sr::levels::LevelsOptions,
     /// Last library root folder (browse grid).
     pub library_root: Option<String>,
     /// Most-recently-read volume paths, newest first, deduped, capped at
@@ -245,6 +251,8 @@ impl Default for Settings {
             scroll: false,
             gpu: false,
             color_detection: ColorDetectionPref::Traditional,
+            auto_levels: false,
+            levels: Default::default(),
             library_root: None,
             recents: Vec::new(),
             resume_on_startup: true,

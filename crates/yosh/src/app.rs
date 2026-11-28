@@ -29,6 +29,7 @@ use crate::library::{Library, VolKind, cover_bytes};
 use crate::profiles::{self, ProfileId, Profiles};
 use crate::ui::{self, UiState};
 use crate::update;
+use yosh_engine::decode::DecodeOptions;
 use yosh_engine::gesture::{GestureCtx, GestureEvent, Phase, TouchGestures};
 use yosh_engine::i18n::{self, Lang, tr};
 use yosh_engine::layout::Layout;
@@ -391,6 +392,12 @@ struct State {
     /// Results of off-thread "next/previous book in the series" lookups.
     komga_sib_tx: std::sync::mpsc::Sender<Result<(Option<String>, i64), String>>,
     komga_sib_rx: std::sync::mpsc::Receiver<Result<(Option<String>, i64), String>>,
+    /// The open book's black peak from the book-wide autolevel scan (`LevelsOptions::book_fallback`).
+    book_black: Option<u16>,
+    /// Generation of the running scan (a newer one, or a closed book, cancels it).
+    levels_scan_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    levels_scan_tx: std::sync::mpsc::Sender<(u64, Option<u16>)>,
+    levels_scan_rx: std::sync::mpsc::Receiver<(u64, Option<u16>)>,
     /// The open Komga book's series as book keys in reading order, fetched in the background
     /// when the book opens so `[` / `]` are instant; the key is the book it was fetched for.
     komga_siblings: Option<(String, Vec<String>)>,
@@ -1219,6 +1226,7 @@ impl ApplicationHandler for App {
         let (sib_tx, sib_rx) = std::sync::mpsc::channel();
         let (komga_sib_tx, komga_sib_rx) = std::sync::mpsc::channel();
         let (komga_sibs_tx, komga_sibs_rx) = std::sync::mpsc::channel();
+        let (levels_scan_tx, levels_scan_rx) = std::sync::mpsc::channel();
         let (info_tx, info_rx) = std::sync::mpsc::channel();
         // Channels for the live-folder-refresh watcher: raw notify events in, and
         // off-thread `FolderSource` rebuilds out.
@@ -1263,8 +1271,11 @@ impl ApplicationHandler for App {
         reader.fit_no_upscale = settings.no_stretch;
         reader.spine_strength = effective_spine(&settings);
         reader.spine_width = settings.spine_shadow_width;
-        reader.decode_options =
-            effective_decode_options(settings.color_detection, settings.perf, on_battery);
+        reader.decode_options = DecodeOptions {
+            auto_levels: settings.auto_levels,
+            levels: settings.levels,
+            ..effective_decode_options(settings.color_detection, settings.perf, on_battery)
+        };
         // Decode→UI wakeup: a worker that finishes a page schedules the frame that
         // draws it (winit's `request_redraw` is thread-safe), so the loop doesn't
         // have to keep drawing on the chance that one landed. Set once here and
@@ -1338,6 +1349,10 @@ impl ApplicationHandler for App {
             komga_sync: Default::default(),
             komga_sib_tx,
             komga_sib_rx,
+            book_black: None,
+            levels_scan_gen: Default::default(),
+            levels_scan_tx,
+            levels_scan_rx,
             komga_siblings: None,
             komga_sibs_tx,
             komga_sibs_rx,
@@ -2795,6 +2810,59 @@ impl State {
         self.komga_conn.clone()
     }
 
+    /// (Re)start the book-wide autolevel scan for the open volume — when the auto-levels book
+    /// peak fallback is on. Forgets the previous book's peak first. The scan reads every page
+    /// on a few background threads; its consensus arrives in `poll_background`.
+    fn start_levels_scan(&mut self) {
+        use std::sync::atomic::Ordering;
+        let generation = self.levels_scan_gen.fetch_add(1, Ordering::SeqCst) + 1; // cancels a running scan
+        let had_peak = self.book_black.take().is_some();
+        let wanted = self.settings.auto_levels && self.settings.levels.book_fallback;
+        if let (true, Some(source)) = (wanted, self.reader.source.clone()) {
+            let (tx, wake, current, options) =
+                (self.levels_scan_tx.clone(), frame_waker(&self.window), self.levels_scan_gen.clone(), self.settings.levels);
+            std::thread::spawn(move || {
+                let len = source.len();
+                let workers = std::thread::available_parallelism().map_or(2, |n| n.get().min(4));
+                let pages = std::sync::Mutex::new(Vec::new());
+                std::thread::scope(|s| {
+                    for w in 0..workers {
+                        let (source, pages, current) = (&source, &pages, &current);
+                        s.spawn(move || {
+                            for i in (w..len).step_by(workers) {
+                                if current.load(Ordering::SeqCst) != generation {
+                                    return;
+                                }
+                                if let Some(page) = source.read_page(i).ok().and_then(|b| yosh_engine::decode::levels_page_stats(&b, &options)) {
+                                    pages.lock().unwrap_or_else(|e| e.into_inner()).push(page);
+                                }
+                            }
+                        });
+                    }
+                });
+                if current.load(Ordering::SeqCst) == generation {
+                    let pages = pages.into_inner().unwrap_or_default();
+                    let _ = tx.send((generation, yosh_engine::sr::levels::consensus(&pages, &options)));
+                    wake(); // send-then-wake
+                }
+            });
+        }
+        if had_peak {
+            // The previous peak no longer applies: decode again without it.
+            self.reader.set_decode_options(self.decode_options());
+        }
+    }
+
+    /// The decode policy the settings ask for right now: colour detection (ML modes step down on
+    /// battery / the Low tier) and auto levels.
+    fn decode_options(&self) -> DecodeOptions {
+        DecodeOptions {
+            auto_levels: self.settings.auto_levels,
+            levels: yosh_engine::sr::levels::LevelsOptions { book_black: self.book_black, ..self.settings.levels },
+            ..effective_decode_options(self.settings.color_detection, self.settings.perf, self.on_battery)
+        }
+    }
+
     /// Whether reading progress is kept in step with Komga (set up, and not switched off).
     fn komga_sync_on(&self) -> bool {
         self.komga_conn.is_some() && self.komga_cfg.sync_progress
@@ -3155,6 +3223,7 @@ impl State {
         self.reader.rotation = 0; // each volume opens upright
         self.reader.source = Some(source);
         self.reader.open_at(idx);
+        self.start_levels_scan();
         push_recent(&mut self.settings, &key);
         // Leaving a Komga book: send its last page, then track the new one (if it is one).
         if let Some(update) = self.komga_sync.flush() {
@@ -3481,11 +3550,7 @@ impl State {
     /// option (or a power re-check that found nothing new) costs nothing.
     fn apply_perf(&mut self) {
         let tier = self.effective_tier();
-        self.reader.set_decode_options(effective_decode_options(
-            self.settings.color_detection,
-            self.settings.perf,
-            self.on_battery,
-        ));
+        self.reader.set_decode_options(self.decode_options());
         if tier == self.applied_tier {
             return;
         }
@@ -3669,6 +3734,13 @@ impl State {
         changed |= self.poll_folder_watch();
         // Auto-update: pick up the background check result and any apply result.
         changed |= self.ui.komga.poll();
+        while let Ok((generation, peak)) = self.levels_scan_rx.try_recv() {
+            if generation == self.levels_scan_gen.load(std::sync::atomic::Ordering::SeqCst) && peak != self.book_black {
+                self.book_black = peak;
+                self.reader.set_decode_options(self.decode_options());
+                changed = true;
+            }
+        }
         while let Ok(sibs) = self.komga_sibs_rx.try_recv() {
             self.komga_siblings = Some(sibs);
         }
@@ -4398,6 +4470,8 @@ impl State {
             _ => String::new(),
         };
         self.ui.color_detection = self.settings.color_detection;
+        self.ui.auto_levels = self.settings.auto_levels;
+        self.ui.levels = yosh_engine::sr::levels::LevelsOptions { book_black: self.book_black, ..self.settings.levels };
         self.ui.komga_available = self.komga_client().is_some();
         self.ui.open_is_komga = self.volume_key.as_deref().is_some_and(yosh_komga::key::is_komga);
         self.ui.library_source = self.library_source;
@@ -4907,11 +4981,26 @@ impl State {
         }
         if let Some(mode) = self.ui.req_set_color_detection.take() {
             self.settings.color_detection = mode;
-            self.reader.set_decode_options(effective_decode_options(
-                mode,
-                self.settings.perf,
-                self.on_battery,
-            ));
+            self.reader.set_decode_options(self.decode_options());
+            self.info_for = None;
+            config::save(&self.settings);
+            ui_acted = true;
+        }
+        if let Some(o) = self.ui.req_set_levels.take() {
+            let book_changed = o.book_fallback != self.settings.levels.book_fallback;
+            self.settings.levels = o;
+            self.reader.set_decode_options(self.decode_options());
+            if book_changed || o.book_fallback {
+                self.start_levels_scan(); // the options the peaks are measured with may have moved
+            }
+            self.info_for = None;
+            config::save(&self.settings);
+            ui_acted = true;
+        }
+        if let Some(on) = self.ui.req_set_auto_levels.take() {
+            self.settings.auto_levels = on;
+            self.reader.set_decode_options(self.decode_options());
+            self.start_levels_scan();
             self.info_for = None;
             config::save(&self.settings);
             ui_acted = true;

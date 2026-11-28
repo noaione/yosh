@@ -859,6 +859,7 @@ impl ColorDetectionPref {
                 Self::Ml => ColorDetection::Ml,
                 Self::Ogsox => ColorDetection::Ogsox,
             },
+            ..Default::default()
         }
     }
 

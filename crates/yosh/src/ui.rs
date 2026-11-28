@@ -254,6 +254,12 @@ pub struct UiState {
     pub req_set_lang: Option<Option<yosh_engine::i18n::Lang>>,
     /// Direct color-detection selection from the panel.
     pub req_set_color_detection: Option<crate::config::ColorDetectionPref>,
+    /// Auto levels setting: mirrored from the shell; request to change it.
+    pub auto_levels: bool,
+    pub req_set_auto_levels: Option<bool>,
+    /// The autolevel's parameters, mirrored; a request to change them.
+    pub levels: yosh_engine::sr::levels::LevelsOptions,
+    pub req_set_levels: Option<yosh_engine::sr::levels::LevelsOptions>,
     /// Rescan the current library root (toolbar ⟳). Drained by the app.
     pub rescan: bool,
     /// Series whose section the user clicked to expand/collapse this frame
@@ -1260,6 +1266,57 @@ fn page_jump_window(ctx: &egui::Context, st: &mut UiState) {
 /// (page-turn / resume / theme / performance) live only here. Each control sets a
 /// `req_*` flag that the app drains after the frame. `.open` takes a local copy so
 /// the body can still borrow `st` for the controls.
+/// Every autolevel parameter, under a collapsing header; any change becomes one request.
+fn levels_options(ui: &mut egui::Ui, st: &mut UiState) {
+    let t = &tr().levels;
+    let mut o = st.levels;
+    ui.add_enabled_ui(st.auto_levels, |ui| {
+        ui.collapsing(t.advanced, |ui| {
+            egui::Grid::new("levels_options").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
+                let drag_u8 = |ui: &mut egui::Ui, label: &str, tip: &str, v: &mut u8| {
+                    ui.label(label).on_hover_text(tip);
+                    ui.add(egui::DragValue::new(v).range(0..=255)).on_hover_text(tip);
+                    ui.end_row();
+                };
+                drag_u8(ui, t.upper_limit, t.upper_limit_tip, &mut o.upper_limit);
+                for (label, tip, v) in
+                    [(t.peak_percentage, t.peak_percentage_tip, &mut o.peak_percentage), (t.peak_prominence, t.peak_prominence_tip, &mut o.peak_prominence)]
+                {
+                    ui.label(label).on_hover_text(tip);
+                    ui.add(egui::DragValue::new(v).range(0.0..=100.0).speed(0.05).max_decimals(2)).on_hover_text(tip);
+                    ui.end_row();
+                }
+                ui.label(t.median_filter).on_hover_text(t.median_filter_tip);
+                ui.checkbox(&mut o.median_filter, "").on_hover_text(t.median_filter_tip);
+                ui.end_row();
+                drag_u8(ui, t.lower_limit, t.lower_limit_tip, &mut o.lower_limit);
+                drag_u8(ui, t.upper_bound, t.upper_bound_tip, &mut o.upper_bound);
+                ui.label(t.peak_offset).on_hover_text(t.peak_offset_tip);
+                ui.add(egui::DragValue::new(&mut o.peak_offset).range(-255..=255)).on_hover_text(t.peak_offset_tip);
+                ui.end_row();
+                drag_u8(ui, t.tolerance, t.tolerance_tip, &mut o.tolerance);
+                ui.label(t.auto_gamma).on_hover_text(t.auto_gamma_tip);
+                ui.checkbox(&mut o.auto_gamma, "").on_hover_text(t.auto_gamma_tip);
+                ui.end_row();
+                ui.add_enabled_ui(!o.auto_gamma, |ui| ui.label(t.gamma).on_hover_text(t.gamma_tip));
+                ui.add_enabled(!o.auto_gamma, egui::DragValue::new(&mut o.gamma).range(0.1..=5.0).speed(0.01).max_decimals(2)).on_hover_text(t.gamma_tip);
+                ui.end_row();
+                ui.label(t.book_fallback).on_hover_text(t.book_fallback_tip);
+                ui.checkbox(&mut o.book_fallback, "").on_hover_text(t.book_fallback_tip);
+                ui.end_row();
+            });
+            if ui.button(t.reset).clicked() {
+                o = Default::default();
+            }
+        });
+    });
+    // `book_black` is the shell's (a scan result), never something the controls edit.
+    o.book_black = st.levels.book_black;
+    if o != st.levels {
+        st.req_set_levels = Some(o);
+    }
+}
+
 fn settings_window(ctx: &egui::Context, st: &mut UiState) {
     if !st.settings_open {
         return;
@@ -1271,13 +1328,13 @@ fn settings_window(ctx: &egui::Context, st: &mut UiState) {
     egui::Window::new(t.settings)
         .id(egui::Id::new("settings_window"))
         .collapsible(false)
-        .resizable(false)
+        .resizable(true)
         .open(&mut open)
         .max_height(max_h)
         .show(ctx, |ui| {
           // The panel keeps growing (AI upscaling, hotkeys, Komga…): scroll it instead of
           // letting it run off the bottom of the window.
-          egui::ScrollArea::vertical().auto_shrink([true, true]).show(ui, |ui| {
+          egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             // Settings is a control surface, not copyable document text. Leaving
             // label selection on here lets a drag keep a text-selection highlight
             // alive across the panel; option buttons still show their active value.
@@ -1561,6 +1618,11 @@ fn settings_window(ctx: &egui::Context, st: &mut UiState) {
                     }
                 }
             });
+            // Runs after the detection above, on the pages it calls gray.
+            if ui.checkbox(&mut st.auto_levels.clone(), t.auto_levels).on_hover_text(t.auto_levels_hint).clicked() {
+                st.req_set_auto_levels = Some(!st.auto_levels);
+            }
+            levels_options(ui, st);
 
             ui.separator();
             if ui.button(tr().komga.settings_button).clicked() {

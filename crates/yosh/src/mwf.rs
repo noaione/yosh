@@ -5,8 +5,8 @@
 //! Newtonsoft-serialized workflow whose `Chains` is `{"$values": [...]}`; a chain's
 //! `MinResolution`/`MaxResolution` are `"WxH"` and its scale factors whole numbers,
 //! 0 meaning unbounded, and the first chain that matches an image is used — the
-//! same as [`SrRule`]. A chain's "Auto Adjust Levels on Grayscale Images" carries
-//! over ([`SrRule::auto_levels`]). What yosh has no equivalent for — width limits,
+//! same as [`SrRule`]. (A chain's "Auto Adjust Levels on Grayscale Images" is not
+//! carried over: auto levels is a general yosh setting, not a per-rule one.) What yosh has no equivalent for — width limits,
 //! resizing before the model, a tile size other than the 512 px it always uses,
 //! a grayscale detection threshold other than its own — is reported back
 //! ([`Import::ignored`], [`Import::gray_threshold`]) instead of silently dropped.
@@ -54,7 +54,6 @@ struct Chain {
     /// "Auto (Estimate)", "Maximum", "No Tiling" or a number of pixels.
     #[serde(deserialize_with = "null_as_empty")]
     model_tile_size: String,
-    auto_adjust_levels: bool,
     resize_height_before_upscale: Option<i32>,
     resize_width_before_upscale: Option<i32>,
     resize_factor_before_upscale: Option<f64>,
@@ -71,7 +70,6 @@ impl Default for Chain {
             max_scale_factor: Some(0),
             model_file_path: String::new(),
             model_tile_size: "Auto (Estimate)".into(),
-            auto_adjust_levels: false,
             resize_height_before_upscale: Some(0),
             resize_width_before_upscale: Some(0),
             resize_factor_before_upscale: Some(100.0),
@@ -173,7 +171,6 @@ pub fn parse(text: &str, fallback_name: &str) -> Result<Import, String> {
                 min_scale: c.min_scale_factor.unwrap_or(0).max(0) as f32,
                 max_scale: c.max_scale_factor.unwrap_or(0).max(0) as f32,
                 model: model(&c.model_file_path),
-                auto_levels: c.auto_adjust_levels,
             }
         })
         .collect();
@@ -240,7 +237,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_levels_carry_over_and_tile_size_and_threshold_are_reported() {
+    fn tile_size_and_threshold_are_reported() {
         let mwf = r#"{"GrayscaleDetectionThreshold":20,"Chains":{"$values":[
             {"IsGrayscale":true,"AutoAdjustLevels":true,"ModelTileSize":"Auto (Estimate)","ModelFilePath":"a.onnx"},
             {"IsGrayscale":true,"AutoAdjustLevels":false,"ModelTileSize":"256","ModelFilePath":"b.onnx"},
@@ -250,8 +247,6 @@ mod tests {
             {"IsColor":true,"ModelTileSize":null,"ModelFilePath":"e.onnx"}
         ]}}"#;
         let imp = parse(mwf, "x").unwrap();
-        let levels: Vec<bool> = imp.rules.iter().map(|r| r.auto_levels).collect();
-        assert_eq!(levels, [true, false, false, false, false, false]);
         // 520 snaps to 512, which yosh runs; a null size is "Auto (Estimate)".
         assert_eq!(imp.ignored, vec![(2, Ignored::TileSize(256)), (3, Ignored::TileSize(1024))]);
         assert_eq!(imp.gray_threshold, Some(20));

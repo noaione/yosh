@@ -66,9 +66,16 @@ and the models (about 1 GB with an NVIDIA GPU).
   Windows. On Linux, NVIDIA only. Not on Android.
 - **Profiles:** `Shift`+`1` `2` `3` pick the built-in Quality, Balanced (the default) or Performance
   profiles. `Ctrl`+`1`…`9` are your own, set up in Settings → AI upscaling → *Edit profiles*: which
-  model upscales gray or colour pages at which source height and scale, and whether gray pages get
-  their levels auto-adjusted first (as MangaJaNai GUI does; the built-in profiles do). You can also
+  model upscales gray or colour pages at which source height and scale, You can also
   import a MangaJaNai GUI workflow (`.mwf`). `U` turns upscaling off or on for the current book.
+- **Auto levels** (⚙ Settings, off by default, independent of the add-on): a faded gray scan is stretched so the
+  paper is white and the ink black, in normal reading and before the AI model. It runs after colour detection, on
+  pages that are gray. Every nimages option is exposed under *Auto levels options* (peak search range, minimum
+  peak size / prominence, median filter, the 8–55 ink window, black offset, gamma, …), including **book peak
+  fallback**: a page with no usable ink peak borrows the book's (scanned across the whole volume when it opens).
+  The analysis is nimages' autolevel: the black peak of a 3×3-median-filtered histogram (the white level stays 255), an automatic
+  gamma from the black level, and pages with no real gray ink (already clean, or no dark peak) are left alone.
+  This differs from MangaJaNai GUI's plain stretch, so a page may not come out identical to it.
 - **Removing it:** Settings → AI upscaling → *Remove the add-on* (the Windows uninstaller also
   removes it).
 - **GPU memory:** when yosh is minimized, or two minutes after the last page it upscaled, the add-on

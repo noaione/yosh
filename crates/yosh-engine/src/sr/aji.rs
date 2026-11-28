@@ -71,7 +71,7 @@ pub use yosh_image::aji::{Backend, Device};
 use yosh_image::tiles::{self, Budget, MemoryUse, Shape};
 
 use super::native::{self, NativeLog, NativeReport, NativeUse};
-use super::rules::{auto_levels, select, SrRule};
+use super::rules::{select, SrRule};
 use super::{SrOutcome, Upscaler};
 use crate::pool::Waker;
 
@@ -1016,10 +1016,6 @@ impl Upscaler for AjiUpscaler {
         select(&self.rules(), src_h, gray, target_scale).map(Arc::from)
     }
 
-    fn auto_levels(&self, src_h: u32, gray: bool, target_scale: f32) -> bool {
-        auto_levels(&self.rules(), src_h, gray, target_scale)
-    }
-
     fn set_rules(&self, rules: Vec<SrRule>) {
         *self.rules.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(rules);
     }
@@ -1281,7 +1277,6 @@ mod tests {
             min_scale: 0.0,
             max_scale: 0.0,
             model: Some(model.clone()),
-            auto_levels: false,
         }];
         let (w, h) = (1200u32, 1800u32);
         let px: Vec<u8> = (0..w * h).map(|i| ((i % w) ^ (i / w)) as u8 / 2 + (i.wrapping_mul(2_654_435_761) >> 26) as u8).collect();

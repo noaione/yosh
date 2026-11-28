@@ -167,9 +167,6 @@ struct RuleJson {
     max_scale: f32,
     #[serde(default)]
     model: Option<String>,
-    /// Left out when off, so a rule without it reads the same in an older yosh.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    auto_levels: bool,
 }
 
 impl From<RuleJson> for SrRule {
@@ -182,7 +179,6 @@ impl From<RuleJson> for SrRule {
             min_scale: r.min_scale,
             max_scale: r.max_scale,
             model: r.model,
-            auto_levels: r.auto_levels,
         }
     }
 }
@@ -197,7 +193,6 @@ impl From<&SrRule> for RuleJson {
             min_scale: r.min_scale,
             max_scale: r.max_scale,
             model: r.model.clone(),
-            auto_levels: r.auto_levels,
         }
     }
 }
@@ -394,7 +389,6 @@ mod tests {
                 min_scale: 0.0,
                 max_scale: 0.0,
                 model: Some("4x_general".into()),
-                auto_levels: false,
             }],
         });
         let back = parse(&to_json(&p)).unwrap();
@@ -415,17 +409,14 @@ mod tests {
     }
 
     #[test]
-    fn auto_levels_is_saved_only_when_on() {
+    fn a_rules_json_from_when_levels_were_per_rule_still_reads() {
+        // Auto levels used to be a per-rule flag; it is a general setting now, so the old key
+        // is ignored on read and no longer written.
+        let l = parse(r#"{"profiles":[{"slot":2,"rules":[{"gray":true,"model":"a","auto_levels":true}]}]}"#).unwrap();
+        assert_eq!(l.profiles.slot(2).unwrap().rules[0].model.as_deref(), Some("a"));
         let mut p = Profiles::default();
         p.slots[0] = Some(Custom { name: "Copy".into(), rules: default_rules() });
-        let json = to_json(&p);
-        // The 14 gray rules carry it; the colour ones leave it out.
-        assert_eq!(json.matches("\"auto_levels\": true").count(), 14, "{json}");
-        assert!(!json.contains("\"auto_levels\": false"));
-        assert_eq!(parse(&json).unwrap().profiles, p);
-        // A rules.json from before it reads as off.
-        let l = parse(r#"{"profiles":[{"slot":2,"rules":[{"gray":true,"model":"a"}]}]}"#).unwrap();
-        assert!(!l.profiles.slot(2).unwrap().rules[0].auto_levels);
+        assert!(!to_json(&p).contains("auto_levels"));
     }
 
     #[test]

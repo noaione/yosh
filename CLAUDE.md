@@ -184,11 +184,12 @@ scripts/flipbench.ps1 -Base <ref> -Book "<book>" [-LibraryRoot "<dir>"]         
   Opaque pages take the unchanged path. Still skipped: GIFs, `.ico`s and animations (`SrSkip::Unsupported`,
   "AI ×" in the chip) and pages shown at or below source size (`SrSkip::NotNeeded`, "AI –").
 - **Model choice is data:** `sr::rules` mirrors MangaJaNaiConverterGui's chain rules (first match on
-  source height, gray/color, target scale), including a chain's "Auto Adjust Levels on Grayscale
-  Images" (`SrRule::auto_levels`, on in the default workflow's gray chains, so in all three built-in
-  profiles): `decode::decode_sr` stretches a gray page's luma with `sr::levels` (MangaJaNaiCLI's
-  `levels.rs`) before the model and before any alpha compositing; the kept `SrMaster` and the page
-  record it (`levels`/`sr_levels`), so a rule change that only flips it re-runs the page.
+  source height, gray/color, target scale), (no levels: auto levels is the general `DecodeOptions::auto_levels` setting, `Settings::auto_levels`, off by
+  default, for normal reading and AI upscaling alike). `finish` / `decode_sr` run `sr::levels` (fork: the `nimages`
+  crate's autolevel — median-filtered peaks, the 8–55 ink window, automatic gamma; pages without real faded ink are
+  left alone) **after** the colour decision, on gray pages only; `set_decode_options` re-decodes pages when it flips. Its knobs are `LevelsOptions` (`Settings::levels`, all of nimages'
+  `PeakStats`/`Levels` options); with `book_fallback`, `State::start_levels_scan` measures every page on background
+  threads, takes `consensus`, and feeds it back as `LevelsOptions::book_black` through `set_decode_options`.
   **Profiles** (`profiles.rs`, laid out like mpv-AnimeJaNai's
   slots) pick the rule table: built-in Quality / Balanced / Performance (Shift+1/2/3; `quality_rules`,
   `default_rules` = MangaJaNai GUI's default workflow, `performance_rules`) and nine custom slots
@@ -198,11 +199,10 @@ scripts/flipbench.ps1 -Base <ref> -Book "<book>" [-LibraryRoot "<dir>"]         
   (`Settings::upscale_profile`, a plain string token). A switch hands the new rules to the running
   upscaler (`Upscaler::set_rules`) and `Reader::upscaler_rules_changed` re-runs pages upscaled with a
   model the new rules don't pick. Import .mwf (`mwf.rs`) reads a MangaJaNai GUI workflow export the
-  way MangaJaNaiCLI does, auto levels included; width limits, resize-before-upscale, a model tile
+  way MangaJaNaiCLI does (a chain's auto-levels flag is not carried over); width limits, resize-before-upscale, a model tile
   size (yosh picks tiles itself, below) and a grayscale detection
   threshold other than 12 (`GRAYSCALE_THRESHOLD`) have no yosh equivalent and are reported in the
-  editor as not carried over. The editor's rule table has an *Auto levels* column (gray rules with
-  a model); `rules.json` stores `"auto_levels": true` only when on, so older files read as off.
+  editor as not carried over. `rules.json` from when levels were per-rule still reads (the old key is ignored).
   Model files are named after their ONNX precision, as MangaJaNai GUI 2.0 ships them (the defaults are
   all `_fp16`). The lookup (`sr::aji::lookup_order`) is variant-tolerant, so add-ons built from older or
   newer GUI model files both work and a `rules.json` naming older files keeps working. The exact name

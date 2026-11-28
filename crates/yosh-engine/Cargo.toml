@@ -30,9 +30,13 @@ wpd-simd = ["yosh-image/wpd-simd"]
 mangacolor = ["dep:mangacolor"]
 
 [dependencies]
+serde = { version = "1", features = ["derive"] }
 # The GPU-free imaging core: decoders, ICC, tone curves, HQ resize, page sources.
 # default-features off so the engine's own `rar` feature decides (Android drops it).
 yosh-image = { path = "../yosh-image", default-features = false }
+# Autolevel (peak detection + automatic gamma) for the AI-upscale input, from noaione's
+# vs-nimages; pinned like wpd. MPL-2.0, no dependencies.
+nimages = { git = "https://github.com/noaione/vs-nimages", rev = "bcb615987fed0dd48ad9b771fa097b4332d6af6d" }
 wgpu = "30"
 pollster = "1"
 bytemuck = { version = "1", features = ["derive"] }
